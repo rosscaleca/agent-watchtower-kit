@@ -18,11 +18,11 @@ unverified.
 
 - **One daemon per source**, however many profiles: a single GitHub poller serves `acme`,
   `globex`, and anything else in the config. Adding a client is config, not code.
-- **Eight sources**: `github`, `jira`, `bitbucket` (forge + tracker activity), `inbox` (agent-mail
+- **Nine sources**: `github`, `jira`, `bitbucket` (forge + tracker activity), `inbox` (agent-mail
   arrivals — per-inbox by nature, so each profile lists exactly the addresses its session
   answers for; the address IS the routing key), `schedule` (cron-style named wakes: digests,
   stale sweeps, SLA nudges — the one source that isn't reactive), `stalled` (below),
-  `advisories` (below), and `watchdog` (emits
+  `advisories` (below), `status` (below), and `watchdog` (emits
   `error:` lines into an affected profile's log when a sibling source's watermark goes stale —
   on a headless box nobody is staring at, silence must be a signal, not an assumption).
 - **`advisories` watches the world for a profile's STACK**, not its work: a vulnerability newly
@@ -76,6 +76,46 @@ unverified.
   stripped of controls and capped, and ids are format-checked. Nothing fetched reaches a command
   line except a checked CVE id or GitHub cursor, urlencoded inside gh's one path argument. The
   operator's view: [systems/advisories.md](systems/advisories.md).
+- **`status` watches the SERVICES a profile depends on**: an incident on a provider's public status
+  page, in a part the profile names (`providers` → `components`, `keywords`, and `regions` /
+  `services` for AWS and GCP; a profile with no `status` block gets nothing). Fifteen providers
+  from six kinds of feed, each read ONCE per cycle for every profile: the Statuspage API
+  (`incidents.json`) for Cloudflare, Anthropic, OpenAI, GitHub, Tailscale, Zoom, Twilio, ESET and
+  the Atlassian product pages; Slack's `current`; Google Workspace's and GCP's `incidents.json`;
+  AWS `currentevents` (UTF-16); Azure's RSS; Datadog's `history.rss` per site. Every 5 minutes
+  plus up to 30 s of jitter, and the state file is written every cycle, so the watchdog's
+  10-minute threshold applies unchanged. A feed that fails is skipped for 1, 2, then 4 cycles
+  (held at 4), and one unread (or with rows it cannot read) for 30 minutes is
+  `degraded source=status sub=<feed>` to the profiles that use it, ONCE per outage, with
+  `degraded_recovered`. **First look seeds silently, per feed**: what is open is remembered and never
+  announced, nor its updates or resolution; an incident already resolved then and reopened later is
+  told as new, and what appears later is new; the same holds for a provider, page, site or
+  `maintenance` new to the profile. One
+  that leaves the config (an edit, a typo, the whole block removed) keeps its memory for 24 hours,
+  so coming back within that mutes nothing; gone longer, it is forgotten whole and its next look is
+  a first look. After the first look an incident that matches is one `state=new` line; one that did
+  not match and later does (a component added, the impact rising to `min_impact`), a told one
+  resolved and open again (the provider reopened it, or an absence was a glitch; a new open period,
+  told once its impact reaches `min_impact`), and a told one whose impact rises to a rank at or
+  above `min_impact` not yet told this open period are each one `state=update`; its resolution is one
+  `state=resolved` only for a profile that was told; nothing else is said (a told incident spreading
+  to another named part included). An Azure component names a whole category, and an Azure keyword
+  that names a region skips a run a compass word or a region's number (one digit 2 to 9 standing
+  alone, not followed by a time word, "services" or "percent") extends across whitespace (`Central US` is not
+  South Central US, and `East US` is not "the East US 2 region", but `Central US` is in "West US,
+  Central US" and "Central US 2 hours ago"); a bare glob like `S*` or `*` names no region. A Datadog
+  `Update` entry is not a status; the status is read from the whole description. `seen` (`_seen`, per profile, keyed `<slice>:<id>:<state>` with a cap per slice,
+  open incidents touched last so a cap evicts resolved memory first) dedupes across restarts. Feeds that list only what is open
+  (Slack, AWS, Azure, Statuspage's `scheduled-maintenances/active.json`) resolve an incident absent
+  from two clean reads in a row; a read with rows it cannot read is not clean. A told Statuspage
+  incident pushed out of its 50-incident list is read by id. Maintenances are off by default and
+  told when they start. Config problems are `error: status: …` in the profile's log once per
+  daemon start, and a misspelled filter key skips its provider rather than widen it. A state file
+  that is not JSON is moved aside; one that cannot be read is kept and read again. The line
+  carries no URL; feed text is flattened, stripped of controls and capped, ids are format-checked,
+  TLS is verified, a read is bounded at 30 s in all, and a redirect off https, a compressed answer,
+  a body over 8 MiB and an XML DTD are refused. Trend Micro is not covered (its status page has no
+  machine-readable feed). The operator's view: [systems/status.md](systems/status.md).
 - **`stalled` polls for the ABSENCE of change**: every other source emits on an event, so
   an artefact that is finished and merely waiting emits nothing and falls out of every round
   (a complete PR sat unmerged 16 days). Per profile it computes the stalled set — open PRs with a
@@ -478,7 +518,7 @@ as `?`, and so is a name left with only joiners, whitespace and Default_Ignorabl
 loses its tags. The Jira daemon's text (a summary, a comment, a
 changelog field and value) and the PR titles and comments in the Bitbucket and stalled lines lose the
 same characters, and their whitespace collapses as before. The Bitbucket and stalled daemons write their lines
-with `errors="replace"`, so a lone surrogate in a title becomes `?` and costs no line, as the GitHub daemon's do. The GitHub daemon's text (a PR title, a review or comment body and a review's state, a run's name, branch, title and conclusion, a login, the repo name) passes through `one_line` and loses the same characters, and its whitespace collapses as before. The advisories daemon's text (a KEV vulnerability name, a GitHub advisory summary, an NVD description) loses the same characters and is cut to 120; its `vendor=`, `product=` and `keyword=` are quoted names flattened as above; a package name or a date keeps only `[A-Za-z0-9._:/@+~-]`; and a CVE or GHSA id that does not have its format is not announced at all.
+with `errors="replace"`, so a lone surrogate in a title becomes `?` and costs no line, as the GitHub daemon's do. The GitHub daemon's text (a PR title, a review or comment body and a review's state, a run's name, branch, title and conclusion, a login, the repo name) passes through `one_line` and loses the same characters, and its whitespace collapses as before. The advisories daemon's text (a KEV vulnerability name, a GitHub advisory summary, an NVD description) loses the same characters and is cut to 120; its `vendor=`, `product=` and `keyword=` are quoted names flattened as above; a package name or a date keeps only `[A-Za-z0-9._:/@+~-]`; and a CVE or GHSA id that does not have its format is not announced at all. The status daemon's title loses the same characters and is cut to 120; each name in its `components="…"` is flattened as above, with `|` and `;` replaced so a name can split neither the line nor the list; and an incident id that does not have its provider's format is not announced at all.
 
 ```
 type=pr_opened  repo=app #410 by=bob | <title> ts=2026-08-06T22:10:11Z
@@ -516,6 +556,8 @@ type=advisory src=kev id=CVE-2026-41001 vendor="Microsoft" product="Windows" exp
 type=advisory src=kev id=CVE-2026-41003 vendor="VMware" product="Spring Framework" exploited=yes ransomware=unknown added=2026-09-29 epss=0.52 match=package ecosystem=maven pkg=org.springframework:spring-webmvc | <name> ts=…
 type=advisory src=ghsa id=GHSA-lv01-aaaa-0001 cve=CVE-2026-42001 ecosystem=composer pkg=laravel/framework severity=high exploited=no epss=0.02 | <summary> ts=…   (cve=- when there is none)
 type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high exploited=no epss=0.05 | <description> ts=…   (via=text: no CPE data yet)
+type=status_incident src=github id=121bhnw0ptrb state=new impact=critical components="Webhooks; Pull Requests; Actions" | <title> ts=…   (state=update: newly matches; state=resolved: only after one told)
+type=degraded   source=status sub=github detail=unreachable: … ts=…   (a status feed unread for 30 minutes; once per outage)
 error: sub-fetch reviews failing repeatedly (3 consecutive cycles) — last: gh api …/reviews failed: HTTP 404 ts=…
 error: watchdog: jira stale — watermark 47m old ts=…
 ```
@@ -728,6 +770,8 @@ Then:
    for minting the PM agent's own Jira identity + token). `schedule` and `watchdog` need no
    credentials. `advisories` reads public feeds: its GitHub advisories ride the same `gh` login,
    and an NVD API key (optional, top-level `advisories.nvd_api_key`) only raises NVD's rate limit.
+   `status` reads public status pages and needs no credential (`just install status`; then a
+   `status` block per profile, [systems/status.md](systems/status.md)).
 3. Per-client PM session directories are instantiated from
    [templates/pm-project/](../templates/pm-project/) — its README carries the
    placeholder table, prerequisites, and the go-live acceptance test.
@@ -755,13 +799,19 @@ changes nothing on any host until that host pulls **and reloads**. Per host:
 git -C <checkout> pull --ff-only origin main
 just test                       # before touching launchd, not after
 just install advisories         # once, on a host upgrading from before the advisories source
-for s in github jira bitbucket inbox schedule watchdog advisories; do
+just install status             # once, on a host upgrading from before the status source
+for s in github jira bitbucket inbox schedule watchdog stalled advisories status; do
   launchctl kickstart -k "gui/$(id -u)/com.watchtower.$s"; done
 ```
 
 A pull that adds a source adds no launchd job: `kickstart` of a job that was never installed fails,
 and the daemon never runs. Run `just install <source>` once for it first, from a shell where its
 tools resolve (`just install` bakes that shell's PATH into the plist, as above).
+
+The watchdog imports `status_wake.py` to decide whether a profile's `status` block is configured
+(the daemon's own validation, so the two agree), once, on first use, and keeps that copy until it
+restarts. A change to the status daemon therefore reaches the watchdog only when the watchdog is
+kickstarted too, which the loop above does.
 
 Then verify in this order: every job has a fresh pid; `daemon-<source>.log` shows
 `resumed` for each source (a live pid is not a polling daemon); no `error:` lines in the
