@@ -64,15 +64,18 @@ First look, per slice: a fresh install, a newly added ecosystem or keyword, or a
 as it stands is remembered, and a GHSA or NVD slice starts its window at that moment. Nothing that
 existed before it is announced. After that each slice re-reads its last OVERLAP every cycle (the seen
 memory absorbs the repeat), so an advisory indexed late is still caught. A GHSA or NVD read cut short
-by its page cap keeps its floor and resumes where it stopped next cycle (``resume`` in the slice), so
-a burst delays, never drops. Dedupe is per profile, in ``seen`` (``_seen``): ``kev:<cve>`` for every
-catalog entry, ``ghsa:<id>`` and ``cve:<cve>`` for what was announced. An NVD match on a CVE a KEV or
-GHSA line already announced is not announced again; a KEV line and a GHSA line for one CVE are both
-told (each says something the other does not: exploited, and which package).
+by its page cap keeps its floor and resumes where it stopped next cycle (``resume`` in the slice, and
+for GHSA GitHub's own cursor, ``after``), so a burst delays, never drops: GitHub's pages follow its
+cursor, so not even a burst of advisories updated in one second is skipped. Dedupe is per profile, in
+``seen`` (``_seen``): ``kev:<cve>`` for every catalog entry, ``ghsa:<id>`` and ``cve:<cve>`` for what
+was announced. An NVD match on a CVE a KEV or GHSA line already announced is not announced again; a
+KEV line and a GHSA line for one CVE are both told (each says something the other does not:
+exploited, and which package).
 
 Advisory text is attacker-influenced (a package author, a CVE description). It reaches a line only
 after whitespace is collapsed, control and format characters are dropped and it is capped; ids are
-checked against their formats; nothing fetched is ever put on a command line or into a shell.
+checked against their formats. Nothing fetched goes into a shell, and the only fetched values on a
+command line are a checked CVE id and a checked GitHub cursor, urlencoded inside gh's one path argument.
 
 Event lines::
 
@@ -140,11 +143,15 @@ HTTP_MAX_BYTES = 32 * 1024 * 1024
 
 GH_TIMEOUT_SECS = 45
 GHSA_PER_PAGE = 100
-#: Pages per ecosystem per cycle. A full last page is not a hole: the next cycle resumes where this
-#: one stopped (`resume` in the slice), with the same floor, so a bulk re-touch delays, never drops.
-#: The one thing the keyset cannot page through is a full page updated in ONE second: the read steps
-#: past that second, and says so once, as a hole (`crowded:` in `seen` remembers it was said).
+#: Pages per ecosystem per cycle, each after the last by GitHub's own cursor (`after=`, from the
+#: `Link` header), so a burst of advisories updated in one second is paged through like any other. A
+#: full last page is not a hole: the slice keeps its floor and stores where the read stopped (`resume`,
+#: the read's start, and `after`, the cursor), and the next cycle carries on from there, so a bulk
+#: re-touch delays, never drops.
 GHSA_MAX_PAGES = 10
+#: GitHub's cursor: base64 of its own keyset (`cursor:v2:` and the last advisory's sort key and id).
+#: It reaches gh's command line, urlencoded inside the one path argument, only once it matches this.
+GH_CURSOR = re.compile(r"^[A-Za-z0-9+/_-]{1,512}={0,2}$")
 #: KEV entries looked up on GitHub by CVE per cycle (for a profile's `ecosystems`). The rest wait,
 #: unremembered, for the next cycle. Answers are kept in memory for XREF_TTL_SECS.
 XREF_MAX_PER_CYCLE = 25
@@ -153,7 +160,8 @@ XREF_TTL_SECS = 6 * 3600
 NVD_PER_PAGE = 200
 #: Pages per keyword per cycle. As for GHSA, a read cut short here is not a hole: NVD answers in
 #: publication order, so the next cycle resumes at the last CVE read (`resume` in the slice), with
-#: the same floor. A read that is not in that order holds its window instead, and says so as a hole.
+#: the same floor. A cut read that is not in that order is a hole, and its window is read in halves
+#: instead (`until` in the slice: the end of the half being read), so it still progresses.
 NVD_MAX_PAGES = 5
 #: NVD refuses a publication window longer than 120 days.
 NVD_MAX_RANGE = timedelta(days=119)
@@ -177,9 +185,8 @@ SEVERITY_RANK = {"low": 1, "medium": 2, "moderate": 2, "high": 3, "critical": 4}
 
 #: The dedup memory. `kev` holds the whole catalog (1,810 entries at 2026-11-30, growing a few
 #: hundred a year), touched every cycle; `ghsa` and `cve` hold what was announced, and need only
-#: outlive the OVERLAP they can be returned in. Generous: per profile, a few lines a day. `crowded`
-#: holds the GHSA seconds already reported as stepped past, so the overlap's re-read does not repeat it.
-SEEN_CAPS = {"kev": 8000, "ghsa": 2000, "cve": 4000, "crowded": 200}
+#: outlive the OVERLAP they can be returned in. Generous: per profile, a few lines a day.
+SEEN_CAPS = {"kev": 8000, "ghsa": 2000, "cve": 4000}
 
 #: The keys that make a block name something to match.
 MATCHERS = ("vendors", "ecosystems", "keywords")
@@ -530,22 +537,61 @@ def http_get_json(url, headers=None):
     return json.loads(body.decode("utf-8"))
 
 
-def gh_api(path):
+def gh_api(path, paged=False):
     """One ``gh api`` GET. An argv list, never a shell, and every value in ``path`` was urlencoded
-    by the caller from a validated ecosystem, a timestamp this daemon wrote or a checked CVE id."""
+    by the caller from a validated ecosystem, a timestamp this daemon wrote, a checked CVE id or a
+    checked GitHub cursor (:data:`GH_CURSOR`); an error names the path without its query.
+
+    ``paged``: ``(answer, cursor)``, where ``cursor`` is the ``after=`` of the next page GitHub's
+    ``Link`` header names (None when there is none). gh prints the headers with ``--include`` and
+    they are read here, in-process."""
     if not GH:
         raise RuntimeError("gh not found on PATH")
-    r = subprocess.run([GH, "api", "-H", "Accept: application/vnd.github+json", path],
-                       capture_output=True, text=True, timeout=GH_TIMEOUT_SECS)
+    argv = [GH, "api"] + (["--include"] if paged else []) + ["-H", "Accept: application/vnd.github+json", path]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=GH_TIMEOUT_SECS)
     if r.returncode != 0:
         raise RuntimeError("gh api %s failed: %s" % (path.split("?")[0], text(r.stderr, 160)))
-    return json.loads(r.stdout)
+    if not paged:
+        return json.loads(r.stdout)
+    head, body = _split_included(r.stdout)
+    return json.loads(body), next_cursor(head)
 
 
-def ghsa_path(eco, since):
+def _split_included(out):
+    """gh's ``--include`` output as ``(headers, body)``: the status line, the headers, a blank line,
+    then the body as without it."""
+    m = re.search(r"\r?\n\r?\n", out)
+    if not out.startswith("HTTP/") or m is None:
+        raise ValueError("gh api --include printed no header block")
+    return out[:m.start()], out[m.end():]
+
+
+def next_cursor(head):
+    """The ``after=`` cursor of the ``rel="next"`` link in a header block, or None when there is no
+    next page. A next page whose cursor is missing or is not one (:data:`GH_CURSOR`) raises: the
+    read cannot go on, and that is a hole, not the end."""
+    for line in head.splitlines()[1:]:
+        name, _, value = line.partition(":")
+        if name.strip().lower() != "link":
+            continue
+        for url, rel in re.findall(r'<([^>]*)>\s*;\s*rel="?([^",;]*)"?', value):
+            if rel.strip().lower() != "next":
+                continue
+            for pair in urllib.parse.urlsplit(url).query.split("&"):
+                key, _, raw = pair.partition("=")
+                if key == "after":
+                    cursor = urllib.parse.unquote(raw)
+                    if GH_CURSOR.match(cursor):
+                        return cursor
+            raise ValueError("GitHub named a next page without a readable cursor")
+    return None
+
+
+def ghsa_path(eco, since, after=None):
     return "/advisories?" + urllib.parse.urlencode([
         ("type", "reviewed"), ("ecosystem", eco), ("updated", ">=" + since),
-        ("sort", "updated"), ("direction", "asc"), ("per_page", GHSA_PER_PAGE)])
+        ("sort", "updated"), ("direction", "asc"), ("per_page", GHSA_PER_PAGE)]
+        + ([("after", after)] if after else []))
 
 
 def xref_path(cve):
@@ -623,19 +669,18 @@ class Feeds(object):
             return catalog
         return self._once(("kev",), fetch)
 
-    def ghsa(self, eco, since):
-        """``(advisories, complete, resume, crowded)``: reviewed advisories in ``eco`` updated at or
-        after ``since``, oldest update first, paged by keyset on ``updated_at`` up to GHSA_MAX_PAGES.
-        ``resume`` is where an incomplete read stopped. ``crowded`` lists the seconds a full page was
-        stepped past: the keyset is the second, so whatever else was updated in that second is not read.
+    def ghsa(self, eco, since, after=None):
+        """``(advisories, complete, cursor)``: reviewed advisories in ``eco`` updated at or after
+        ``since``, oldest update first, from ``after`` (GitHub's cursor, when an earlier read stopped
+        there), each page after the last by the cursor GitHub names for it, up to GHSA_MAX_PAGES.
+        ``cursor`` is where an incomplete read stopped, for the same ``since``.
 
-        (GitHub's cursor, ``after=``, would page through such a second, but it travels only in the
-        ``Link`` response header: reading it means parsing ``gh api --include`` output and putting a
-        server-issued token on gh's command line. So the step stays, and is reported, not silent.)"""
+        The cursor is GitHub's own keyset (the advisory's sort key and id), so the read never skips:
+        any number of advisories updated in one second are paged through like any others."""
         def fetch():
-            items, ids, q, crowded = [], set(), since, []
+            items, ids, cursor = [], set(), after
             for _ in range(GHSA_MAX_PAGES):
-                page = gh_api(ghsa_path(eco, q))
+                page, nxt = gh_api(ghsa_path(eco, since, cursor), paged=True)
                 self._after()
                 if not isinstance(page, list):
                     raise ValueError("the advisories answer is not a list")
@@ -644,19 +689,15 @@ class Feeds(object):
                     if isinstance(gid, str) and gid not in ids:
                         ids.add(gid)
                         items.append(adv)
-                if len(page) < GHSA_PER_PAGE:
-                    return items, True, None, crowded
-                last = _seen.parse_ts(page[-1].get("updated_at") if isinstance(page[-1], dict) else None)
-                if last is None:
-                    raise ValueError("a full page whose last advisory has no updated_at")
-                floor = _seen.parse_ts(q)
-                if floor is not None and last <= floor:
-                    # A full page all updated in one second: step past it rather than ask forever.
-                    crowded.append(iso(floor))
-                    last = floor + timedelta(seconds=1)
-                q = iso(last)
-            return items, False, q, crowded
-        return self._once(("ghsa", eco, since), fetch)
+                # GitHub's Link header says whether there is more, not the page's length: a short
+                # page it names a next page for is followed. An empty one ends the read, whatever.
+                if nxt is None or not page:
+                    return items, True, None
+                if not GH_CURSOR.match(nxt):
+                    raise ValueError("GitHub named a next page without a readable cursor")
+                cursor = nxt
+            return items, False, cursor
+        return self._once(("ghsa", eco, since, after), fetch)
 
     def ghsa_by_cve(self, cve):
         """The ``vulnerabilities`` GitHub lists for ``cve`` (reviewed advisories), or None when this
@@ -938,25 +979,18 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
                  % (profile, eco, now_iso))
             continue
         floor = _seen.parse_ts(sl["from"])
+        since = sl.get("resume") or sl["from"]
         try:
-            items, complete, resume, crowded = feeds.ghsa(eco, sl.get("resume") or sl["from"])
+            items, complete, cursor = feeds.ghsa(eco, since, sl.get("after"))
         except Exception as e:
             holes.record("ghsa", "%s: %s" % (eco, describe(e)))
             note("[%s] note: ghsa %s not fetched — %s" % (profile, eco, describe(e)))
+            if sl.get("after"):
+                # A stored cursor must not pin the slice if it is what GitHub refuses: the next
+                # cycle re-reads from the read's start, by time (seen absorbs the repeat).
+                advance[("ghsa", eco)] = dict((k, v) for k, v in sl.items() if k != "after")
             continue
-        reads[("ghsa", eco)] = (sl["from"], _seen.parse_ts(sl.get("resume") or sl["from"]))
-        for second in crowded:
-            # Said once per second (the overlap re-reads it for two hours), as a hole: a match
-            # updated in that second past the first page was not read.
-            mark = "crowded:%s@%s" % (eco, second)
-            if mark in seen:
-                _seen.touch_seen(seen, mark)
-                continue
-            settle.append(mark)
-            holes.record("ghsa", "%s: a full page of advisories updated at %s; any more updated in that "
-                                 "second were not read" % (eco, second))
-            note("[%s] ghsa %s: more than a page of advisories updated at %s; the read stepped past "
-                 "that second" % (profile, eco, second))
+        reads[("ghsa", eco)] = (sl["from"], _seen.parse_ts(since))
         for adv in items:
             gid = ghsa_id(adv.get("ghsa_id"))
             if gid is None:
@@ -976,9 +1010,9 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
         if complete:
             advance[("ghsa", eco)] = {"from": iso(max(floor, now - OVERLAP))}
         else:
-            advance[("ghsa", eco)] = {"from": sl["from"], "resume": resume}
-            note("[%s] ghsa %s: more than %d advisories updated since %s; the next cycle resumes at %s"
-                 % (profile, eco, GHSA_PER_PAGE * GHSA_MAX_PAGES, sl.get("resume") or sl["from"], resume))
+            advance[("ghsa", eco)] = {"from": sl["from"], "resume": since, "after": cursor}
+            note("[%s] ghsa %s: more than %d advisories read since %s; the next cycle resumes at GitHub's cursor"
+                 % (profile, eco, GHSA_PER_PAGE * GHSA_MAX_PAGES, since))
 
     # ---- NVD: CVEs by keyword ----------------------------------------------------------------
     nslices = state.setdefault("nvd", {})
@@ -995,11 +1029,18 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
         floor = _seen.parse_ts(sl["from"])
         begin = _seen.parse_ts(sl.get("resume") or sl["from"])
         start = max(begin, now - NVD_MAX_RANGE)
+        until = _seen.parse_ts(sl.get("until"))         # set while a window is read in halves
+        if until is not None and not start < until < now:
+            until = None
         if start > begin:
+            # A loss, not a delay (after downtime, or a hold, of more than 119 days): a hole.
+            holes.record("nvd", "%s: the window from %s is past NVD's 120-day limit; CVEs published "
+                                "before %s are not read" % (text(keyword, 40), iso(begin), iso(start)))
             note("[%s] nvd %r: the window is cut to NVD's 120-day limit; CVEs published before %s are not read"
                  % (profile, keyword, iso(start)))
+        end = until or now
         try:
-            found, complete, resume = feeds.nvd(keyword, nvd_time(start), nvd_time(now))
+            found, complete, resume = feeds.nvd(keyword, nvd_time(start), nvd_time(end))
         except Exception as e:
             holes.record("nvd", "%s: %s" % (text(keyword, 40), describe(e)))
             note("[%s] note: nvd %r not fetched — %s" % (profile, keyword, describe(e)))
@@ -1018,26 +1059,38 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
                 named.add(cid)
                 cands.append(nvd_candidate(cid, cve, keyword, via, where=("nvd", low)))
         if complete:
-            advance[("nvd", low)] = {"from": iso(max(floor, now - OVERLAP))}
+            if until is not None:
+                # The first part of a halved window is read: the next cycle reads on from its end.
+                advance[("nvd", low)] = {"from": sl["from"], "resume": iso(until)}
+            else:
+                advance[("nvd", low)] = {"from": iso(max(floor, now - OVERLAP))}
             continue
         # Cut short at NVD_MAX_PAGES: as GHSA does, keep the floor and resume where the read stopped,
         # so a burst (a broad keyword after downtime) delays, never drops.
         cap = NVD_PER_PAGE * NVD_MAX_PAGES
-        if resume is None:
+        nxt = {"from": sl["from"]}
+        second = start.replace(microsecond=0)
+        if resume is None and end - start >= timedelta(seconds=2):
+            # Not in publication order, so no time is safe to resume from. Halve the window: the
+            # next cycle reads the first half (`until`), then on from its end; each half that is
+            # still too big halves again, so the read always progresses.
             after = start
-            holes.record("nvd", "%s: more than %d CVEs in the window, not in publication order; "
-                                "the window holds" % (text(keyword, 40), cap))
-        elif resume.replace(microsecond=0) <= start.replace(microsecond=0):
-            after = start.replace(microsecond=0) + timedelta(seconds=1)
+            nxt["until"] = iso(start + (end - start) // 2)
+            holes.record("nvd", "%s: more than %d CVEs in the window, not in publication order; it is "
+                                "read in halves, to %s first" % (text(keyword, 40), cap, nxt["until"]))
+        elif resume is None or resume.replace(microsecond=0) <= second:
+            # More than `cap` CVEs inside one second: step past it, and say so.
+            after = second + timedelta(seconds=1)
             holes.record("nvd", "%s: more than %d CVEs published at %s; the rest of that second not read"
-                         % (text(keyword, 40), cap, iso(start)))
+                         % (text(keyword, 40), cap, iso(second)))
         else:
-            after = resume
-        advance[("nvd", low)] = {"from": sl["from"]}
+            after = resume              # in order: on from here to now, a halved window's end or not
         if after > floor:
-            advance[("nvd", low)]["resume"] = iso(after)
-        note("[%s] nvd %r: more than %d CVEs published since %s; the next cycle resumes at %s"
-             % (profile, keyword, cap, iso(start), iso(after)))
+            nxt["resume"] = iso(after)
+        advance[("nvd", low)] = nxt
+        note("[%s] nvd %r: more than %d CVEs published since %s; the next cycle resumes at %s%s"
+             % (profile, keyword, cap, iso(start), iso(after),
+                (" to %s" % nxt["until"]) if "until" in nxt else ""))
 
     # ---- EPSS: enrichment only ---------------------------------------------------------------
     want = sorted(set(c.cve for c in cands if c.cve))
@@ -1126,6 +1179,12 @@ def _slices(raw):
         entry = {"from": sl["from"]}
         if isinstance(sl.get("resume"), str) and _seen.parse_ts(sl["resume"]) is not None:
             entry["resume"] = sl["resume"]
+            # GitHub's cursor belongs to the read that started at `resume`; without it, or not a
+            # cursor, the read starts again from `resume`, by time.
+            if isinstance(sl.get("after"), str) and GH_CURSOR.match(sl["after"]):
+                entry["after"] = sl["after"]
+        if isinstance(sl.get("until"), str) and _seen.parse_ts(sl["until"]) is not None:
+            entry["until"] = sl["until"]                 # an NVD window being read in halves
         out[name] = entry
     return out
 
