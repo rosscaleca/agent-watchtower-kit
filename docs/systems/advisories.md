@@ -122,9 +122,13 @@ type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high expl
   read in parts: a part that is cut halves, a part read whole is followed by one twice as wide, so
   the read catches up even while new CVEs keep arriving); and more than 1,000 CVEs for one keyword
   published in one second (the rest of that second is not read). A GitHub read that fails keeps
-  its place; only a cursor GitHub refuses (a 4xx other than a rate limit) is dropped, and the read
-  starts again from its start, by time. A full GitHub page in one second with no next page named
-  is a hole, and the read holds there.
+  its place and its cursor: after a 401 (credentials), any 403 (a rate limit, or a permission
+  refusal), a 408 or a 429, a 5xx, a timeout or a network error. Only a cursor GitHub refuses (any
+  other 4xx, such as 400, 404 or 422, on the request that carried it) is dropped, and the read then
+  starts again from its start, by time. A full GitHub page with no next page named is asked again
+  one advisory smaller: if GitHub then names a next page, the read goes on (the page was simply
+  the last, exactly full); if not, the Link header is not coming through, and the read goes on by
+  time, or, inside one second, is a hole and holds there.
 - `error: advisories: nothing in the block can be matched — <why>`: the block names vendors,
   ecosystems or keywords, and none is valid. Once per daemon start.
 
@@ -189,5 +193,11 @@ type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high expl
   up to 1,000 advisories per ecosystem, or CVEs per keyword, per hour. GitHub resumes at its own
   cursor, so even a bulk re-touch of thousands of advisories in one second is read whole. An NVD
   window is cut to NVD's 120-day limit, and says so as `degraded sub=nvd`.
+- **NVD out of publication order is slower:** read in parts, a keyword's window sustains roughly a
+  quarter to a half of a read's 1,000 CVEs a cycle (a part read whole is followed by one twice as
+  wide, which is often cut and read again): about 250 to 500 CVEs per keyword an hour, far more than
+  NVD publishes for any keyword. A narrow burst at the old end of a long window then spends some
+  nearly empty cycles widening back to now. This only applies if NVD stops answering in publication
+  order, and it is always said as `degraded sub=nvd`.
 - **The first look announces nothing**, by design. To see what a new profile would have matched
   recently, read the feeds directly; the daemon will not replay history.

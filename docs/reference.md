@@ -68,9 +68,11 @@ unverified.
   resumes next cycle from where it stopped, with the same floor (GitHub at its cursor, NVD at its
   last publication time, or, for an NVD answer out of that order, in parts of the window that halve
   when cut and double when read whole, so it catches up under steady inflow), so it delays and never
-  drops. A failed GitHub read keeps its cursor unless GitHub refused that cursor (a 4xx other than a
-  rate limit). An NVD window older than NVD's 120-day limit is cut, and the cut is a
-  `degraded sub=nvd` line. Advisory text is attacker-influenced: it reaches a line flattened,
+  drops. A failed GitHub read keeps its cursor (after a 401, any 403, a 408 or 429, a 5xx, a timeout
+  or a network error) unless GitHub refused that cursor (any other 4xx, on the request that carried
+  it). A full GitHub page with no next link is asked again one smaller, which tells an exactly full
+  last page from a Link header that did not come through. An NVD window older than NVD's 120-day
+  limit is cut, and the cut is a `degraded sub=nvd` line. Advisory text is attacker-influenced: it reaches a line flattened,
   stripped of controls and capped, and ids are format-checked. Nothing fetched reaches a command
   line except a checked CVE id or GitHub cursor, urlencoded inside gh's one path argument. The
   operator's view: [systems/advisories.md](systems/advisories.md).
