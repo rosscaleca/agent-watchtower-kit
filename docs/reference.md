@@ -62,12 +62,15 @@ unverified.
   never adopts it. A line is recorded once written and the windows move after every line is, so a write
   that fails loses nothing. A feed that fails is `degraded sub=kev|ghsa|ghsa-xref|nvd|epss` and
   holds its window; NVD refusing for rate (403, 429, 503) is not asked again that cycle. GitHub
-  advisory pages are read by keyset on `updated_at`, 10 pages of 100 per ecosystem a cycle, and
-  NVD's 5 pages of 200 per keyword in its own publication order; a bigger burst resumes next cycle
-  from where it stopped, with the same floor, so it delays and never drops. The one exception is a
-  full GitHub page updated inside one second: the keyset steps past that second and says so once
-  as `degraded sub=ghsa`. Advisory text is attacker-influenced: it reaches a line flattened, stripped of
-  controls and capped, ids are format-checked, and nothing fetched reaches a command line. The
+  advisory pages follow GitHub's own cursor (`after=`, read from the `Link` header that
+  `gh api --include` prints), 10 pages of 100 per ecosystem a cycle, so a burst inside one second is
+  read whole; NVD is read 5 pages of 200 per keyword, in its own publication order. A bigger burst
+  resumes next cycle from where it stopped, with the same floor (GitHub at its cursor, NVD at its
+  last publication time, or, for an NVD answer out of that order, half the window at a time), so it
+  delays and never drops. An NVD window older than NVD's 120-day limit is cut, and the cut is a
+  `degraded sub=nvd` line. Advisory text is attacker-influenced: it reaches a line flattened,
+  stripped of controls and capped, and ids are format-checked. Nothing fetched reaches a command
+  line except a checked CVE id or GitHub cursor, urlencoded inside gh's one path argument. The
   operator's view: [systems/advisories.md](systems/advisories.md).
 - **`stalled` polls for the ABSENCE of change**: every other source emits on an event, so
   an artefact that is finished and merely waiting emits nothing and falls out of every round

@@ -11,7 +11,7 @@ with no `advisories` block gets nothing. The daemon's design is in the
 | Feed | What a line means | How a profile matches | How it is read |
 |---|---|---|---|
 | **CISA Known Exploited Vulnerabilities (KEV)** | Exploited in the wild: the CVE was not in the catalog at the last look | `vendors`: a case-insensitive glob on the entry's vendor or product. `keywords`: a whole word of either. `ecosystems`: the packages GitHub lists for the same CVE | One JSON document (about 2 MB) |
-| **GitHub Advisory Database**, reviewed advisories | Newly published, or newly reviewed, for a package | `ecosystems`: ecosystem → package globs | `gh api /advisories` per ecosystem, by update time |
+| **GitHub Advisory Database**, reviewed advisories | Newly published, or newly reviewed, for a package | `ecosystems`: ecosystem → package globs | `gh api /advisories` per ecosystem, by update time, page by page on GitHub's own cursor |
 | **NVD CVE API 2.0** | Newly published CVE | `keywords`: once NVD has analysed the CVE, the vendor or product of a CPE it marks vulnerable (not the platform the product runs on); otherwise a whole word of its description | Per keyword, by publication time. Only for a profile with `keywords` |
 | **FIRST EPSS** | Probability of exploitation in the next 30 days | Added to every line; can lift a low-severity item (`epss_min`) | One batch lookup for the CVEs about to be announced |
 
@@ -117,9 +117,10 @@ type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high expl
 - A failed feed is `type=degraded sub=kev|ghsa|ghsa-xref|nvd|epss`, paired with
   `degraded_recovered`. After 3 failing cycles it becomes `error: sub-fetch <sub> failing
   repeatedly`. A whole cycle that keeps failing is `error: advisories polling failing repeatedly`.
-  Two reads that answered but could not be read whole are holes too: a full GitHub page updated
-  inside one second (`sub=ghsa`, once per second), and an NVD read cut short and not in publication
-  order (`sub=nvd`).
+  Some NVD reads that answered are holes too (`sub=nvd`): a window older than NVD's 120-day limit
+  (what is cut is never read); a read cut short and not in publication order (it is then read in
+  halves, and still progresses); and more than 1,000 CVEs for one keyword published in one second
+  (the rest of that second is not read).
 - `error: advisories: nothing in the block can be matched — <why>`: the block names vendors,
   ecosystems or keywords, and none is valid. Once per daemon start.
 
@@ -175,17 +176,13 @@ type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high expl
 - **KEV or EPSS down:** a GitHub or NVD match below `min_severity` that KEV (`exploited`) or EPSS
   (`epss_min`) could still lift is neither announced nor dropped while that feed is down. Its
   window keeps its place, and the match is judged, once, when the feed answers, however long the
-  outage (within NVD's 120-day limit). The window re-reads from that match every cycle, so if more
-  than 1,000 items follow it, the rest are delayed until the feed answers, never dropped. A match
-  that passes the bar anyway goes out at once, with `exploited=?` or GitHub's own score (else
-  `epss=?`).
+  outage, within NVD's 120-day limit (a held NVD match that outlives it is cut, and the cut is a
+  `degraded sub=nvd` line). The window re-reads from that match every cycle, so if more than 1,000
+  items follow it, the rest are delayed until the feed answers, never dropped. A match that passes
+  the bar anyway goes out at once, with `exploited=?` or GitHub's own score (else `epss=?`).
 - **After downtime:** KEV catches up fully. GitHub and NVD resume where their windows stopped, at
-  up to 1,000 advisories per ecosystem, or CVEs per keyword, per hour. An NVD window is cut to
-  NVD's 120-day limit.
-- **GitHub bursts inside one second:** GitHub's advisories are paged by update time, to the
-  second. When more than 100 advisories in one ecosystem share one second (a bulk re-touch), the
-  read steps past that second after the first 100, and says so once as `degraded sub=ghsa`. Most
-  such bursts are old advisories, which are not announced anyway; a new one inside the burst is
-  missed.
+  up to 1,000 advisories per ecosystem, or CVEs per keyword, per hour. GitHub resumes at its own
+  cursor, so even a bulk re-touch of thousands of advisories in one second is read whole. An NVD
+  window is cut to NVD's 120-day limit, and says so as `degraded sub=nvd`.
 - **The first look announces nothing**, by design. To see what a new profile would have matched
   recently, read the feeds directly; the daemon will not replay history.
