@@ -97,7 +97,7 @@ The hook blocks turn-end at most once per event, and it fails open: any error in
 | `skill/` | Claude Code skills: `wake-watchers` (arm a session's watch for a profile), `client-intake` (turn client email into tickets safely), `pm-launch` (start the coordinator sessions) |
 | `templates/pm-project/` | A starting directory for a per-client coordinator ("PM") session: its `CLAUDE.md` and context files |
 | `launchd/` | The plist template `just install` fills in for each source |
-| `docs/` | The [PM charter](docs/pm-charter.md), the [worker conventions](docs/worker-conventions.md), the [rules for agents' email](docs/agent-email.md), [setting up the agent's own Jira account](docs/atlassian-service-account.md), [vulnerability advisories](docs/systems/advisories.md), [provider status](docs/systems/status.md), and the detailed [reference](docs/reference.md) |
+| `docs/` | The [PM charter](docs/pm-charter.md), the [worker conventions](docs/worker-conventions.md), the [rules for agents' email](docs/agent-email.md), [setting up the agent's own Jira account](docs/atlassian-service-account.md), [monitoring by system](docs/systems/README.md) (Microsoft 365, Datadog/AWS, ESET PROTECT, [vulnerability advisories](docs/systems/advisories.md), [provider status](docs/systems/status.md) and the event sources), and the detailed [reference](docs/reference.md) |
 | `config.example.json` | An example profile configuration |
 | `tests/` | The unit tests, run under an audit that fails if any test touches the live state or logs |
 
@@ -135,6 +135,7 @@ The hook blocks turn-end at most once per event, and it fails open: any error in
 - [docs/worker-conventions.md](docs/worker-conventions.md): the same contract from the worker sessions' side.
 - [docs/agent-email.md](docs/agent-email.md): the rules every agent follows for its own mail: sending only as itself, whose word a mail carries, draft-show-send, and safe resends.
 - [docs/atlassian-service-account.md](docs/atlassian-service-account.md): giving the agent its own Jira identity and token.
+- [docs/systems/](docs/systems/README.md): what a session can watch, system by system. For each: what is read, the exact permissions, how often it runs, how to set it up, and how findings are judged and reported. Covers [Microsoft 365](docs/systems/microsoft-365.md), [Datadog and AWS](docs/systems/datadog.md), [ESET PROTECT](docs/systems/eset-protect.md), and the GitHub, Bitbucket, Jira and inbox sources.
 - [docs/systems/advisories.md](docs/systems/advisories.md): the vulnerability-advisory source: what it reads, how a profile declares its stack, and how a session should act on a match.
 - [docs/systems/status.md](docs/systems/status.md): the provider-status source: which status pages it reads, how a profile names the parts it depends on, and how a session should act on an incident.
 
