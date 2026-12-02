@@ -1,7 +1,7 @@
 set shell := ["bash", "-cu"]
 
 repo := justfile_directory()
-sources := "github jira bitbucket inbox schedule watchdog stalled"
+sources := "github jira bitbucket inbox schedule watchdog stalled advisories"
 
 # List recipes
 default:

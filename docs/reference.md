@@ -18,12 +18,45 @@ unverified.
 
 - **One daemon per source**, however many profiles: a single GitHub poller serves `acme`,
   `globex`, and anything else in the config. Adding a client is config, not code.
-- **Seven sources**: `github`, `jira`, `bitbucket` (forge + tracker activity), `inbox` (agent-mail
+- **Eight sources**: `github`, `jira`, `bitbucket` (forge + tracker activity), `inbox` (agent-mail
   arrivals — per-inbox by nature, so each profile lists exactly the addresses its session
   answers for; the address IS the routing key), `schedule` (cron-style named wakes: digests,
-  stale sweeps, SLA nudges — the one source that isn't reactive), and `watchdog` (emits
+  stale sweeps, SLA nudges — the one source that isn't reactive), `stalled` (below),
+  `advisories` (below), and `watchdog` (emits
   `error:` lines into an affected profile's log when a sibling source's watermark goes stale —
   on a headless box nobody is staring at, silence must be a signal, not an assumption).
+- **`advisories` watches the world for a profile's STACK**, not its work: a vulnerability newly
+  published, or newly known to be exploited, in something the profile declares it runs
+  (`vendors`, `ecosystems` with package globs, `keywords`; a profile with no `advisories` block
+  gets nothing). Four public feeds, each read ONCE per cycle for every profile (two profiles asking
+  the same question in a cycle cost one request; a question that failed is not asked twice):
+  CISA's KEV catalog (a cveID not in it at the last look is newly exploited; matched by vendor or
+  product glob, by keyword, or by the packages GitHub lists for that CVE), GitHub's *reviewed*
+  advisories per ecosystem through `gh api` (new = published or reviewed at or after the window's
+  floor, since an advisory first published unreviewed becomes matchable when it is reviewed),
+  NVD's CVE API by keyword (CPE vendor/product when NVD has analysed the CVE, else a whole word of
+  the description), and FIRST's EPSS score as enrichment only. Hourly (`POLL_SECS`, plus up to 5
+  minutes of jitter); a cycle with a hole is retried after 10 minutes, doubling back to hourly.
+  Between reads the loop touches each profile's state file every 5 minutes, so the watchdog's
+  10-minute stale threshold applies unchanged; `since` in the file is the last completed read.
+  **First look seeds silently, per slice**: the KEV catalog as it stands is remembered and a GHSA
+  or NVD window starts at that moment; the same holds for an ecosystem or keyword added later, and
+  for `kev_alert` turned on later. Each GHSA and NVD window then re-reads its last 2 hours every
+  cycle for indexing lag, and `seen` (`_seen`, per profile: `kev:` every catalog entry, `ghsa:` and
+  `cve:` what was announced) absorbs the repeat; an NVD match on a CVE a GHSA line announced is
+  not announced again. With the memory intact every listed entry is remembered; for a memory partly
+  lost, an unremembered KEV entry added 7 or more days before the last complete look is adopted
+  silently (positive evidence it predates the look), and a state with no catalog memory at all
+  looks again silently, so a lost memory never replays the catalog. A look is not complete while an
+  entry still waits for its GitHub package lookup, so a long GitHub outage delays that entry and
+  never adopts it. A line is recorded once written and the windows move after every line is, so a write
+  that fails loses nothing. A feed that fails is `degraded sub=kev|ghsa|ghsa-xref|nvd|epss` and
+  holds its window; NVD refusing for rate (403, 429, 503) is not asked again that cycle. GitHub
+  advisory pages are read by keyset on `updated_at`, 10 pages of 100 per ecosystem a cycle; a
+  bigger burst resumes next cycle from where it stopped, with the same floor, so it delays and
+  never drops. Advisory text is attacker-influenced: it reaches a line flattened, stripped of
+  controls and capped, ids are format-checked, and nothing fetched reaches a command line. The
+  operator's view: [systems/advisories.md](systems/advisories.md).
 - **`stalled` polls for the ABSENCE of change**: every other source emits on an event, so
   an artefact that is finished and merely waiting emits nothing and falls out of every round
   (a complete PR sat unmerged 16 days). Per profile it computes the stalled set — open PRs with a
@@ -426,7 +459,7 @@ as `?`, and so is a name left with only joiners, whitespace and Default_Ignorabl
 loses its tags. The Jira daemon's text (a summary, a comment, a
 changelog field and value) and the PR titles and comments in the Bitbucket and stalled lines lose the
 same characters, and their whitespace collapses as before. The Bitbucket and stalled daemons write their lines
-with `errors="replace"`, so a lone surrogate in a title becomes `?` and costs no line, as the GitHub daemon's do. The GitHub daemon's text (a PR title, a review or comment body and a review's state, a run's name, branch, title and conclusion, a login, the repo name) passes through `one_line` and loses the same characters, and its whitespace collapses as before.
+with `errors="replace"`, so a lone surrogate in a title becomes `?` and costs no line, as the GitHub daemon's do. The GitHub daemon's text (a PR title, a review or comment body and a review's state, a run's name, branch, title and conclusion, a login, the repo name) passes through `one_line` and loses the same characters, and its whitespace collapses as before. The advisories daemon's text (a KEV vulnerability name, a GitHub advisory summary, an NVD description) loses the same characters and is cut to 120; its `vendor=`, `product=` and `keyword=` are quoted names flattened as above; a package name or a date keeps only `[A-Za-z0-9._:/@+~-]`; and a CVE or GHSA id that does not have its format is not announced at all.
 
 ```
 type=pr_opened  repo=app #410 by=bob | <title> ts=2026-08-06T22:10:11Z
@@ -460,6 +493,10 @@ type=pair_window_open repo=app #569 waits-on=acme/companion#8 | <title> ts=…  
 type=pair_trailer_unparsed repo=app #569 | Lands-with: companion#8 ts=…   (a trailer that did not parse — here the owner is missing)
 type=stalled    kind=pair repo=app #569 waits-on=acme/companion#8 idle=2d | <title> ts=…
 type=stalled_cleared key=pair:acme/app#569->acme/companion#8 since=… ts=…   (the companion merged)
+type=advisory src=kev id=CVE-2026-41001 vendor="Microsoft" product="Windows" exploited=yes ransomware=known added=2026-09-29 epss=0.94 match=vendor | <name> ts=…   (newly in CISA KEV)
+type=advisory src=kev id=CVE-2026-41003 vendor="VMware" product="Spring Framework" exploited=yes ransomware=unknown added=2026-09-29 epss=0.52 match=package ecosystem=maven pkg=org.springframework:spring-webmvc | <name> ts=…
+type=advisory src=ghsa id=GHSA-lv01-aaaa-0001 cve=CVE-2026-42001 ecosystem=composer pkg=laravel/framework severity=high exploited=no epss=0.02 | <summary> ts=…   (cve=- when there is none)
+type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high exploited=no epss=0.05 | <description> ts=…   (via=text: no CPE data yet)
 error: sub-fetch reviews failing repeatedly (3 consecutive cycles) — last: gh api …/reviews failed: HTTP 404 ts=…
 error: watchdog: jira stale — watermark 47m old ts=…
 ```
@@ -649,7 +686,7 @@ consecutive failures of one sub-fetch; transient blips stay in the daemon log as
 ```sh
 git clone <this repository's URL> ~/Development/Agent-Watchtower
 cd ~/Development/Agent-Watchtower
-just install            # all six daemons; or: just install github
+just install            # every daemon; or: just install github
 ```
 
 `just install` bakes the **installing shell's PATH** into each plist
@@ -670,7 +707,8 @@ Then:
    ever touches this repo's code), `bkt` configured (Bitbucket), Jira token in the config,
    Inbox (agent mail) events API key in the config (see [atlassian-service-account.md](atlassian-service-account.md)
    for minting the PM agent's own Jira identity + token). `schedule` and `watchdog` need no
-   credentials.
+   credentials. `advisories` reads public feeds: its GitHub advisories ride the same `gh` login,
+   and an NVD API key (optional, top-level `advisories.nvd_api_key`) only raises NVD's rate limit.
 3. Per-client PM session directories are instantiated from
    [templates/pm-project/](../templates/pm-project/) — its README carries the
    placeholder table, prerequisites, and the go-live acceptance test.
@@ -697,7 +735,7 @@ changes nothing on any host until that host pulls **and reloads**. Per host:
 ```sh
 git -C <checkout> pull --ff-only origin main
 just test                       # before touching launchd, not after
-for s in github jira bitbucket inbox schedule watchdog; do
+for s in github jira bitbucket inbox schedule watchdog advisories; do
   launchctl kickstart -k "gui/$(id -u)/com.watchtower.$s"; done
 ```
 

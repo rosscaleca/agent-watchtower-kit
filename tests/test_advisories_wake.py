@@ -1,0 +1,852 @@
+#!/usr/bin/env python3
+"""advisories_wake: new and newly exploited vulnerabilities, matched to each profile's stack.
+
+The four feeds (CISA KEV, GitHub's advisory database through ``gh api``, NVD, FIRST EPSS) are
+served by :class:`Hub` from recorded fixture JSON in ``tests/fixtures/advisories/`` (each API's real
+response shape, synthetic ids), with the filters each API applies (GitHub's ``updated>=``, ``per_page``
+and ``cve_id``; NVD's publication window, keyword and paging). No network, no real clock in the
+cycles, and ``STATE_DIR`` / ``LOG_DIR`` point at a throwaway tree, under the suite's live-write audit.
+
+The clock: the first cycle is at T0 (2026-09-29 12:00 UTC) and seeds; the fixtures' "new" items are
+published or added between 12:00 and 13:00; the next cycle runs at 13:00.
+Run: `just test` (or `python3 -m unittest discover -s tests`).
+"""
+import copy
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "daemons"))
+
+import _seen  # noqa: E402
+import advisories_wake as aw  # noqa: E402
+import watchdog_wake  # noqa: E402
+
+#: The module's own gh_api, taken before any test patches it.
+_real_gh_api = aw.gh_api
+
+FIXTURES = os.path.join(HERE, "fixtures", "advisories")
+T0 = datetime(2026, 9, 29, 12, 0, 0, tzinfo=timezone.utc)
+HOUR = timedelta(hours=1)
+
+#: The example the config documents: PHP/Composer, Java/Maven, Microsoft, Apple, Zoom.
+ACME = {"vendors": ["Microsoft", "Apple", "Zoom"],
+        "ecosystems": {"composer": ["laravel/framework", "symfony/*"],
+                       "maven": ["org.springframework*", "com.fasterxml.jackson*", "org.apache.logging.log4j:*"]},
+        "keywords": ["php", "openjdk", "tomcat"],
+        "min_severity": "high", "kev_alert": True, "epss_min": 0.1}
+#: A second client with a different stack, polled in the same cycle.
+GLOBEX = {"ecosystems": {"npm": ["lodash"]}, "keywords": ["fortios"]}
+
+#: What ACME is told at 13:00, in order: KEV first, then GHSA, then NVD, each by id.
+ACME_LINES = [
+    'type=advisory src=kev id=CVE-2026-41001 vendor="Microsoft" product="Windows" exploited=yes '
+    'ransomware=known added=2026-09-29 epss=0.94 match=vendor '
+    '| Microsoft Windows SMB Client Improper Access Control Vulnerability',
+    'type=advisory src=kev id=CVE-2026-41003 vendor="VMware" product="Spring Framework" exploited=yes '
+    'ransomware=unknown added=2026-09-29 epss=0.52 match=package ecosystem=maven '
+    'pkg=org.springframework:spring-webmvc | VMware Spring Framework Remote Code Execution Vulnerability',
+    'type=advisory src=kev id=CVE-2026-41004 vendor="PHP Group" product="PHP" exploited=yes '
+    'ransomware=unknown added=2026-09-29 epss=0.21 match=keyword | PHP Argument Injection Vulnerability',
+    'type=advisory src=ghsa id=GHSA-jk06-aaaa-0006 cve=CVE-2026-42006 ecosystem=maven '
+    'pkg=com.fasterxml.jackson.core:jackson-databind severity=high exploited=no epss=0.07 '
+    '| jackson-databind polymorphic typing gadget',
+    'type=advisory src=ghsa id=GHSA-lv01-aaaa-0001 cve=CVE-2026-42001 ecosystem=composer '
+    'pkg=laravel/framework severity=high exploited=no epss=0.02 '
+    '| Laravel Framework has a mass assignment bypass in Eloquent',
+    'type=advisory src=ghsa id=GHSA-sf02-aaaa-0002 cve=CVE-2026-42002 ecosystem=composer '
+    'pkg=symfony/http-foundation severity=low exploited=no epss=0.35 '
+    '| Symfony HttpFoundation trusts a spoofed X-Forwarded-Prefix',
+    'type=advisory src=ghsa id=GHSA-sp05-aaaa-0005 cve=CVE-2026-41003 ecosystem=maven '
+    'pkg=org.springframework:spring-webmvc severity=critical exploited=yes epss=0.52 '
+    '| Spring Framework remote code execution through data binding',
+    'type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high exploited=no epss=0.05 '
+    '| In PHP 8.3 before 8.3.99 the filter extension mishandles a crafted URL.',
+    'type=advisory src=nvd id=CVE-2026-43002 keyword="tomcat" via=text severity=high exploited=no epss=0.03 '
+    '| Apache Tomcat mishandles chunked trailers, allowing request smuggling.',
+]
+
+
+def fixture(name):
+    with open(os.path.join(FIXTURES, name)) as fh:
+        return json.load(fh)
+
+
+def ids(lines):
+    return [l.split(" id=", 1)[1].split(" ", 1)[0] for l in lines if l.startswith("type=advisory")]
+
+
+class Hub(object):
+    """The four feeds, served from the recorded fixtures with each API's own filtering."""
+
+    def __init__(self):
+        self.kev = fixture("kev_baseline.json")
+        self.ghsa = fixture("ghsa_advisories.json")
+        self.nvd = [v["cve"] for v in fixture("nvd_cves.json")["vulnerabilities"]]
+        self.epss = dict((row["cve"], row) for row in fixture("epss_scores.json")["data"])
+        self.fail = {}          # feed -> the exception its next requests raise
+        self.calls = []         # (kind, url or path, headers)
+        self.pauses = []
+
+    def later(self):
+        """The catalog as it stands after the first look: five entries more."""
+        self.kev = fixture("kev_later.json")
+
+    def _maybe_fail(self, feed):
+        if feed in self.fail:
+            raise self.fail[feed]
+
+    def http_get_json(self, url, headers=None):
+        self.calls.append(("http", url, dict(headers or {})))
+        parts = urllib.parse.urlsplit(url)
+        query = dict(urllib.parse.parse_qsl(parts.query))
+        base = "%s://%s%s" % (parts.scheme, parts.netloc, parts.path)
+        if base == aw.KEV_URL:
+            self._maybe_fail("kev")
+            return copy.deepcopy(self.kev)
+        if base == aw.EPSS_URL:
+            self._maybe_fail("epss")
+            rows = [self.epss[c] for c in query["cve"].split(",") if c in self.epss]
+            return {"status": "OK", "status-code": 200, "version": "1.0", "access": "public",
+                    "total": len(rows), "offset": 0, "limit": 100, "data": copy.deepcopy(rows)}
+        if base == aw.NVD_URL:
+            self._maybe_fail("nvd")
+            start, end = _seen.parse_ts(query["pubStartDate"]), _seen.parse_ts(query["pubEndDate"])
+            word = query["keywordSearch"].lower()
+            hits = [c for c in self.nvd if start <= _seen.parse_ts(c["published"]) <= end
+                    and word in json.dumps(c).lower()]
+            first, size = int(query["startIndex"]), int(query["resultsPerPage"])
+            page = hits[first:first + size]
+            return {"resultsPerPage": len(page), "startIndex": first, "totalResults": len(hits),
+                    "format": "NVD_CVE", "version": "2.0", "timestamp": "2026-09-29T13:00:00.000",
+                    "vulnerabilities": [{"cve": copy.deepcopy(c)} for c in page]}
+        raise AssertionError("unexpected URL %s" % url)
+
+    def gh_api(self, path):
+        self.calls.append(("gh", path, {}))
+        parts = urllib.parse.urlsplit(path)
+        query = dict(urllib.parse.parse_qsl(parts.query))
+        assert parts.path == "/advisories", path
+        assert query.get("type") == "reviewed", path
+        if "cve_id" in query:
+            self._maybe_fail("xref")
+            return [copy.deepcopy(a) for a in self.ghsa if a["cve_id"] == query["cve_id"]]
+        self._maybe_fail("ghsa")
+        assert query["updated"].startswith(">="), path
+        floor = _seen.parse_ts(query["updated"][2:])
+        hits = sorted((a for a in self.ghsa
+                       if any(v["package"]["ecosystem"] == query["ecosystem"] for v in a["vulnerabilities"])
+                       and _seen.parse_ts(a["updated_at"]) >= floor), key=lambda a: a["updated_at"])
+        return copy.deepcopy(hits[:int(query["per_page"])])
+
+    def asked(self, kind, needle):
+        return sum(1 for k, where, _ in self.calls if k == kind and needle in where)
+
+
+class Base(unittest.TestCase):
+    """The daemon's own load/poll/save on a private tree, with the hub as the outside world. A cycle
+    shares one ``Feeds`` across its profiles, as ``main()`` does."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.hub = Hub()
+        self.lines, self.notes = {}, []
+        self.state_dir = os.path.join(tmp, "state")
+        self.tmp = tmp
+        for patch in (mock.patch.object(aw, "STATE_DIR", self.state_dir),
+                      mock.patch.object(aw, "LOG_DIR", os.path.join(tmp, "logs")),
+                      mock.patch.object(aw, "emit", lambda p, line: self.lines.setdefault(p, []).append(line)),
+                      mock.patch.object(aw, "note", self.notes.append),
+                      mock.patch.object(aw, "http_get_json", self.hub.http_get_json),
+                      mock.patch.object(aw, "gh_api", self.hub.gh_api),
+                      mock.patch.object(aw, "_pause", self.hub.pauses.append)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.states = {}
+        self.now = T0
+
+    def cycle(self, profiles, nvd_key=None, advance=True):
+        """One feed cycle at ``self.now``; ``{profile: the lines it emitted}``. Then an hour passes."""
+        before = dict((p, len(self.lines.get(p, []))) for p in profiles)
+        feeds = aw.Feeds(self.now, nvd_key=nvd_key)
+        for profile, cfg in profiles.items():
+            state = self.states.setdefault(profile, aw.load_state(profile))
+            aw.poll_profile(profile, cfg, state, feeds)
+        if advance:
+            self.now += HOUR
+        return dict((p, self.lines.get(p, [])[before[p]:]) for p in profiles)
+
+    def restart(self):
+        """What launchd's restart does to the daemon's memory: everything is reloaded from disk."""
+        self.states = {}
+
+    def seeded(self, profiles):
+        """The first look at T0, then the catalog grows; the next cycle is at 13:00."""
+        first = self.cycle(profiles)
+        self.hub.later()
+        return first
+
+    def saved(self, profile):
+        with open(os.path.join(self.state_dir, "%s.json" % profile)) as fh:
+            return json.load(fh)
+
+
+class FirstRunDoesNotFlood(Base):
+    """A fresh install, or a slice added later, remembers what exists and announces nothing of it."""
+
+    def test_the_first_cycle_announces_nothing_and_reads_only_the_catalog(self):
+        self.hub.later()                        # everything new is already out at the first look
+        self.now = T0 + 2 * HOUR
+        out = self.cycle({"acme": ACME})
+        self.assertEqual(out["acme"], [])
+        self.assertEqual(self.hub.asked("http", aw.KEV_URL), 1)
+        self.assertEqual(self.hub.asked("gh", "/advisories"), 0, "a seeded slice asks nothing")
+        self.assertEqual(self.hub.asked("http", aw.NVD_URL), 0)
+        saved = self.saved("acme")
+        self.assertEqual(saved["kev_read"], "2026-09-29")
+        self.assertEqual(saved["ghsa"], {"composer": {"from": "2026-09-29T14:00:00Z"},
+                                         "maven": {"from": "2026-09-29T14:00:00Z"}})
+        self.assertEqual(sorted(saved["nvd"]), ["openjdk", "php", "tomcat"])
+        self.assertEqual(len([s for s in saved["seen"] if s.startswith("kev:")]), 8, "the whole catalog")
+        self.assertTrue(any("first look" in n for n in self.notes), self.notes)
+
+    def test_the_next_cycle_announces_only_what_came_after(self):
+        self.hub.later()
+        self.now = T0 + 2 * HOUR
+        self.cycle({"acme": ACME})
+        self.assertEqual(self.cycle({"acme": ACME})["acme"], [], "everything in the fixtures predates 14:00")
+
+    def test_a_lost_state_file_seeds_again_rather_than_replaying(self):
+        self.seeded({"acme": ACME})
+        self.assertEqual(len(self.cycle({"acme": ACME})["acme"]), len(ACME_LINES))
+        os.remove(os.path.join(self.state_dir, "acme.json"))
+        self.restart()
+        self.assertEqual(self.cycle({"acme": ACME})["acme"], [])
+
+    def test_an_ecosystem_added_later_seeds_silently(self):
+        self.seeded({"acme": ACME})
+        self.cycle({"acme": ACME})                                   # 13:00
+        wider = dict(ACME, ecosystems=dict(ACME["ecosystems"], npm=["lodash"]))
+        self.assertEqual(self.cycle({"acme": wider})["acme"], [])     # 14:00: npm seeds
+        later = self.cycle({"acme": wider})["acme"]                   # 15:00
+        self.assertEqual(later, [])
+        self.assertFalse(any("lodash" in l for l in self.lines["acme"]),
+                         "lodash's advisory predates the npm slice")
+
+    def test_kev_alert_turned_on_later_seeds_silently(self):
+        quiet = dict(ACME, kev_alert=False)
+        self.seeded({"acme": quiet})
+        out = self.cycle({"acme": quiet})["acme"]
+        self.assertFalse(any(" src=kev " in l for l in out), out)
+        self.assertIn("exploited=yes", " ".join(out), "the catalog still marks a GHSA line")
+        self.assertEqual(self.cycle({"acme": ACME})["acme"], [], "turning it on seeds")
+        self.assertEqual(self.cycle({"acme": ACME})["acme"], [])
+
+    def test_a_kev_failure_on_the_first_look_seeds_on_the_first_answer(self):
+        self.hub.fail["kev"] = urllib.error.URLError("down")
+        self.cycle({"acme": ACME})
+        self.assertIsNone(self.saved("acme")["kev_read"])
+        self.hub.later()
+        del self.hub.fail["kev"]
+        out = self.cycle({"acme": ACME})["acme"]
+        self.assertFalse(any(" src=kev " in l for l in out), "the first answer seeds, it does not flood")
+
+
+class MatchingPerProfile(Base):
+
+    def setUp(self):
+        super(MatchingPerProfile, self).setUp()
+        self.profiles = {"acme": ACME, "globex": GLOBEX}
+        self.seeded(self.profiles)
+        self.out = self.cycle(self.profiles)
+
+    def test_acme_is_told_exactly_its_stack(self):
+        self.assertEqual(self.out["acme"], ACME_LINES)
+
+    def test_globex_is_told_only_its_own(self):
+        self.assertEqual(ids(self.out["globex"]), ["CVE-2026-41002", "GHSA-np10-aaaa-0010"])
+        self.assertIn('match=keyword', self.out["globex"][0])
+        self.assertIn("ecosystem=npm pkg=lodash severity=high", self.out["globex"][1])
+
+    def test_each_feed_is_read_once_per_cycle_whatever_the_profiles(self):
+        self.hub.calls = []
+        self.hub.ghsa.append(dict(copy.deepcopy(self.hub.ghsa[0]), ghsa_id="GHSA-lv11-aaaa-0011",
+                                  cve_id=None, updated_at="2026-09-29T13:10:00Z",
+                                  published_at="2026-09-29T13:10:00Z", github_reviewed_at="2026-09-29T13:10:00Z"))
+        twin = {"acme": ACME, "acme-twin": ACME}
+        self.states["acme-twin"] = copy.deepcopy(self.states["acme"])
+        out = self.cycle(twin)
+        self.assertEqual(out["acme"], out["acme-twin"])
+        self.assertEqual(ids(out["acme"]), ["GHSA-lv11-aaaa-0011"])
+        self.assertIn("cve=- ", out["acme"][0], "an advisory with no CVE says so")
+        self.assertEqual(self.hub.asked("http", aw.KEV_URL), 1)
+        self.assertEqual(self.hub.asked("gh", "ecosystem=composer"), 1)
+        self.assertEqual(self.hub.asked("http", "keywordSearch=php"), 1)
+
+    def test_a_profile_without_a_block_gets_nothing_and_asks_nothing(self):
+        self.hub.calls = []
+        for cfg in (None, {}, {"vendors": [], "ecosystems": {}, "keywords": []},
+                    {"ecosystems": {"cobol": ["*"]}}, {"min_severity": "high"}):
+            with self.subTest(cfg=cfg):
+                state = aw.fresh_state()
+                holes = aw.poll_profile("initech", cfg, state, aw.Feeds(self.now))
+                self.assertFalse(holes)
+                self.assertEqual(state, aw.fresh_state())
+        self.assertEqual(self.hub.calls, [])
+        self.assertNotIn("initech", self.lines)
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "initech.json")))
+
+
+class DedupeAcrossPolls(Base):
+
+    def setUp(self):
+        super(DedupeAcrossPolls, self).setUp()
+        self.seeded({"acme": ACME})
+        self.first = self.cycle({"acme": ACME})["acme"]
+
+    def test_the_overlap_is_read_again_and_nothing_is_told_twice(self):
+        self.assertEqual(self.first, ACME_LINES)
+        for _ in range(3):
+            self.assertEqual(self.cycle({"acme": ACME})["acme"], [])
+
+    def test_a_restart_repeats_nothing(self):
+        self.restart()
+        self.assertEqual(self.cycle({"acme": ACME})["acme"], [])
+
+    def test_a_cve_told_by_ghsa_is_not_told_again_by_nvd(self):
+        told = [l for l in self.first if "CVE-2026-42001" in l]
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("src=ghsa", told[0])
+
+    def test_an_item_held_below_the_bar_is_not_remembered(self):
+        seen = self.saved("acme")["seen"]
+        self.assertNotIn("ghsa:GHSA-sf03-aaaa-0003", seen)
+        self.assertIn("ghsa:GHSA-lv01-aaaa-0001", seen)
+        self.assertIn("cve:CVE-2026-43001", seen)
+
+    def test_the_windows_keep_their_overlap_and_never_go_behind_the_seed(self):
+        self.assertEqual(self.saved("acme")["ghsa"]["composer"], {"from": "2026-09-29T12:00:00Z"})
+        self.cycle({"acme": ACME})                    # 14:00
+        self.cycle({"acme": ACME})                    # 15:00
+        self.assertEqual(self.saved("acme")["ghsa"]["composer"], {"from": "2026-09-29T13:00:00Z"})
+        self.assertEqual(self.saved("acme")["nvd"]["php"], {"from": "2026-09-29T13:00:00Z"})
+
+    def test_the_state_carries_the_build_and_the_seen_version(self):
+        saved = self.saved("acme")
+        self.assertEqual(saved["build"], aw.BUILD)
+        self.assertEqual(saved["seen_v"], _seen.SEEN_V)
+        self.assertEqual(saved["since"], "2026-09-29T13:00:00Z")
+
+
+class WritesBeforeWindows(Base):
+    """A line is recorded once it is written, and the windows move only after every line is: a
+    write that fails (the log's disk full) loses nothing."""
+
+    def test_a_failed_write_moves_no_window_and_the_next_cycle_tells_the_rest(self):
+        self.seeded({"acme": ACME})
+        self.cycle({"acme": ACME})                                       # 13:00
+        self.cycle({"acme": ACME})                                       # 14:00
+        late = copy.deepcopy(self.hub.ghsa[0])
+        late.update(ghsa_id="GHSA-lv13-aaaa-0013", cve_id=None, published_at="2026-09-29T14:30:00Z",
+                    github_reviewed_at="2026-09-29T14:30:00Z", updated_at="2026-09-29T14:30:00Z")
+        later = copy.deepcopy(late)
+        later.update(ghsa_id="GHSA-lv14-aaaa-0014")
+        self.hub.ghsa += [late, later]
+        real, written = aw.emit, []
+
+        def disk_full_on_the_second(profile, line):
+            if written:
+                raise OSError(28, "No space left on device")
+            written.append(line)
+            real(profile, line)
+        with mock.patch.object(aw, "emit", disk_full_on_the_second):
+            with self.assertRaises(OSError):
+                self.cycle({"acme": ACME})                               # 15:00
+        state = self.states["acme"]
+        self.assertEqual(state["ghsa"]["composer"], {"from": "2026-09-29T12:00:00Z"}, "would be 13:00")
+        self.assertEqual(state["since"], "2026-09-29T14:00:00Z")
+        self.assertEqual(ids(self.cycle({"acme": ACME})["acme"]), ["GHSA-lv14-aaaa-0014"])   # 16:00
+        self.assertEqual(ids(self.lines["acme"]).count("GHSA-lv13-aaaa-0013"), 1)
+
+
+class KevParsing(Base):
+
+    def test_an_unremembered_entry_added_before_the_last_look_is_adopted_silently(self):
+        self.seeded({"acme": ACME})
+        out = self.cycle({"acme": ACME})["acme"]
+        self.assertNotIn("CVE-2026-40999", " ".join(out), "Microsoft, but added 2026-09-01")
+        self.assertIn("kev:CVE-2026-40999", self.saved("acme")["seen"])
+        self.assertTrue(any("adopted silently" in n for n in self.notes), self.notes)
+
+    def test_vendor_globs_and_product_names_match_case_insensitively(self):
+        entry = {"vendorProject": "Microsoft", "product": "Windows"}
+        for vendors in (["microsoft"], ["MICRO*"], ["windows"], ["Win*"]):
+            rules, _ = aw.rules_of({"vendors": vendors})
+            self.assertEqual(aw.kev_match(rules, entry), "vendor", vendors)
+        rules, _ = aw.rules_of({"vendors": ["Micro"]})
+        self.assertIsNone(aw.kev_match(rules, entry), "a vendor is a glob, not a substring")
+
+    def test_a_keyword_must_be_a_whole_word(self):
+        rules, _ = aw.rules_of({"keywords": ["php"]})
+        self.assertEqual(aw.kev_match(rules, {"vendorProject": "PHP Group", "product": "PHP"}), "keyword")
+        self.assertIsNone(aw.kev_match(rules, {"vendorProject": "phpMyAdmin", "product": "phpMyAdmin"}))
+        self.assertTrue(aw._word("php", "a crash in php-fpm"))
+        self.assertFalse(aw._word("php", "an out-of-bounds read in php_swoole_redis_server_onReceive()"),
+                         "seen live: an identifier is not the product")
+        self.assertTrue(aw._word("http server", "Apache HTTP Server 2.4"))
+
+    def test_malformed_catalog_entries_are_skipped(self):
+        self.hub.kev["vulnerabilities"] += ["not an object", {"cveID": "CVE-12-3"}, {"cveID": None},
+                                            {"vendorProject": "Microsoft"}]
+        self.seeded({"acme": ACME})
+        self.assertEqual(self.cycle({"acme": ACME})["acme"], ACME_LINES)
+
+    def test_a_catalog_without_its_list_is_a_hole(self):
+        self.hub.kev = {"title": "maintenance"}
+        self.cycle({"acme": ACME})
+        self.assertTrue(any(l.startswith("type=degraded sub=kev ") for l in self.lines["acme"]),
+                        self.lines.get("acme"))
+
+    def test_a_failed_github_lookup_is_a_hole_and_is_asked_again(self):
+        self.seeded({"acme": ACME})
+        self.hub.fail["xref"] = RuntimeError("gh api /advisories failed: HTTP 502")
+        out = self.cycle({"acme": ACME})["acme"]
+        self.assertNotIn("CVE-2026-41003", ids(out), "its package match is unknown")
+        self.assertTrue(any(l.startswith("type=degraded sub=ghsa-xref ") for l in out), out)
+        self.assertNotIn("kev:CVE-2026-41003", self.saved("acme")["seen"])
+        del self.hub.fail["xref"]
+        again = self.cycle({"acme": ACME})["acme"]
+        self.assertIn("CVE-2026-41003", ids(again))
+        self.assertIn("type=degraded_recovered sub=ghsa-xref", again)
+
+    def test_a_kev_failure_marks_exploited_unknown_and_tells_later(self):
+        self.seeded({"acme": ACME})
+        self.hub.fail["kev"] = urllib.error.HTTPError(aw.KEV_URL, 503, "Service Unavailable", {}, None)
+        out = self.cycle({"acme": ACME})["acme"]
+        self.assertFalse(any(" src=kev " in l for l in out))
+        self.assertIn("type=degraded sub=kev detail=HTTP 503", out)
+        self.assertTrue(all(" exploited=? " in l for l in out if l.startswith("type=advisory")), out)
+        self.assertEqual(self.saved("acme")["kev_read"], "2026-09-29", "the look did not move")
+        del self.hub.fail["kev"]
+        again = self.cycle({"acme": ACME})["acme"]
+        self.assertEqual(ids([l for l in again if " src=kev " in l]),
+                         ["CVE-2026-41001", "CVE-2026-41003", "CVE-2026-41004"])
+
+    def test_an_entry_waiting_out_a_long_github_outage_is_judged_not_adopted(self):
+        self.seeded({"acme": ACME})
+        self.hub.fail["xref"] = RuntimeError("gh api /advisories failed: HTTP 502")
+        for _ in range(9):
+            out = self.cycle({"acme": ACME})["acme"]
+            self.now += timedelta(days=1)
+            self.assertNotIn("CVE-2026-41003", ids(out))
+        self.assertEqual(self.saved("acme")["kev_read"], "2026-09-29", "the look stays incomplete")
+        del self.hub.fail["xref"]
+        later = self.cycle({"acme": ACME})["acme"]                 # 2026-10-08, nine days on
+        self.assertIn("CVE-2026-41003", ids(later), "added 2026-09-29, still judged on its package")
+        self.assertEqual(self.saved("acme")["kev_read"], "2026-10-08")
+
+    def test_a_state_that_lost_the_catalogs_memory_looks_again_silently(self):
+        self.seeded({"acme": ACME})
+        saved = self.saved("acme")
+        saved["seen"] = [s for s in saved["seen"] if not s.startswith("kev:")]
+        with open(os.path.join(self.state_dir, "acme.json"), "w") as fh:
+            json.dump(saved, fh)
+        self.restart()
+        self.assertIsNone(aw.load_state("acme")["kev_read"])
+        out = self.cycle({"acme": ACME})["acme"]
+        self.assertFalse(any(" src=kev " in l for l in out), "no replay of the catalog")
+        self.assertEqual(ids([l for l in out if " src=ghsa " in l or " src=nvd " in l]),
+                         ids(ACME_LINES[3:]), "the other feeds are unaffected")
+
+    def test_the_lookup_budget_defers_the_rest_to_the_next_cycle(self):
+        self.seeded({"acme": ACME})
+        with mock.patch.object(aw, "XREF_MAX_PER_CYCLE", 1):
+            first = self.cycle({"acme": ACME})["acme"]
+            second = self.cycle({"acme": ACME})["acme"]
+        kev = ids([l for l in first + second if " src=kev " in l])
+        self.assertEqual(sorted(kev), ["CVE-2026-41001", "CVE-2026-41003", "CVE-2026-41004"])
+        self.assertEqual(len(kev), len(set(kev)))
+
+
+class GhsaParsing(Base):
+
+    def setUp(self):
+        super(GhsaParsing, self).setUp()
+        self.seeded({"acme": ACME})
+
+    def test_newly_reviewed_is_new_and_an_old_one_updated_is_not(self):
+        told = ids(self.cycle({"acme": ACME})["acme"])
+        self.assertIn("GHSA-jk06-aaaa-0006", told, "published 2026-08-15, reviewed 12:35")
+        self.assertNotIn("GHSA-lg07-aaaa-0007", told, "Log4Shell, re-touched at 12:40")
+
+    def test_withdrawn_unmatched_and_pre_seed_advisories_are_not_told(self):
+        told = ids(self.cycle({"acme": ACME})["acme"])
+        for gid in ("GHSA-wd08-aaaa-0008", "GHSA-un04-aaaa-0004", "GHSA-bs09-aaaa-0009", "GHSA-np10-aaaa-0010"):
+            self.assertNotIn(gid, told)
+
+    def test_the_severity_bar_and_the_epss_lift(self):
+        told = ids(self.cycle({"acme": ACME})["acme"])
+        self.assertIn("GHSA-sf02-aaaa-0002", told, "low, but EPSS 0.35 >= epss_min 0.1")
+        self.assertNotIn("GHSA-sf03-aaaa-0003", told, "medium, EPSS 0.01")
+        rules, _ = aw.rules_of(ACME)
+        self.assertTrue(aw.passes(rules, "unknown", None, False), "a missing severity does not hide a match")
+        self.assertTrue(aw.passes(rules, "low", None, True), "an exploited CVE always passes")
+        self.assertFalse(aw.passes(rules, "low", None, False))
+
+    def test_paging_by_updated_time_resumes_and_loses_nothing(self):
+        with mock.patch.object(aw, "GHSA_PER_PAGE", 2), mock.patch.object(aw, "GHSA_MAX_PAGES", 1):
+            told = []
+            for _ in range(8):
+                told += self.cycle({"acme": ACME})["acme"]
+        ghsa = ids([l for l in told if " src=ghsa " in l])
+        self.assertEqual(sorted(ghsa), ["GHSA-jk06-aaaa-0006", "GHSA-lv01-aaaa-0001",
+                                        "GHSA-sf02-aaaa-0002", "GHSA-sp05-aaaa-0005"])
+        self.assertEqual(len(ghsa), len(set(ghsa)), "each told once")
+        self.assertTrue(any("the next cycle resumes" in n for n in self.notes))
+        self.assertNotIn("resume", self.saved("acme")["ghsa"]["composer"], "caught up")
+
+    def test_a_failed_ecosystem_holds_its_window_and_the_others_move(self):
+        real = self.hub.gh_api
+
+        def maven_down(path):
+            if "ecosystem=maven" in path:
+                raise RuntimeError("gh api /advisories failed: HTTP 502")
+            return real(path)
+        with mock.patch.object(aw, "gh_api", maven_down):
+            out = self.cycle({"acme": ACME})["acme"]
+        self.assertTrue(any(l.startswith("type=degraded sub=ghsa detail=maven: ") for l in out), out)
+        self.assertEqual(self.saved("acme")["ghsa"]["maven"], {"from": "2026-09-29T12:00:00Z"})
+        later = ids(self.cycle({"acme": ACME})["acme"])
+        self.assertIn("GHSA-jk06-aaaa-0006", later, "read once maven answers")
+
+    def test_package_names_follow_their_ecosystems_rules(self):
+        rules, _ = aw.rules_of({"ecosystems": {"pip": ["django-rest-framework"], "maven": ["org.apache.logging.log4j:*"]}})
+        vulns = [{"package": {"ecosystem": "pip", "name": "Django_REST.framework"}},
+                 {"package": {"ecosystem": "maven", "name": "org.apache.logging.log4j:log4j-core"}},
+                 {"package": {"ecosystem": "maven", "name": "org.apache.logging.log4jx:core"}},
+                 {"package": {"ecosystem": "npm", "name": "django-rest-framework"}},
+                 "not an object", {"package": None}]
+        self.assertEqual(aw.package_matches(rules, vulns),
+                         [("pip", "Django_REST.framework"), ("maven", "org.apache.logging.log4j:log4j-core")])
+
+
+class NvdParsing(Base):
+
+    def setUp(self):
+        super(NvdParsing, self).setUp()
+        self.seeded({"acme": ACME})
+
+    def test_cpe_is_authoritative_and_the_description_is_the_fallback(self):
+        told = self.cycle({"acme": ACME})["acme"]
+        nvd = dict((i, l) for i, l in zip(ids(told), told) if " src=nvd " in l)
+        self.assertIn("via=cpe", nvd["CVE-2026-43001"])
+        self.assertIn("via=text", nvd["CVE-2026-43002"])
+        self.assertNotIn("CVE-2026-43003", nvd, "IntelliJ's CPE, Tomcat only in the text")
+
+    def test_rejected_partial_words_and_low_severity_are_not_told(self):
+        told = ids(self.cycle({"acme": ACME})["acme"])
+        self.assertNotIn("CVE-2026-43004", told, "rejected")
+        self.assertNotIn("CVE-2026-43007", told, "phpMyAdmin is not php")
+        self.assertNotIn("CVE-2026-43006", told, "LOW, EPSS 0.001")
+        self.assertNotIn("CVE-2026-43000", told, "published before the first look")
+
+    def test_without_a_key_nvd_requests_are_six_seconds_apart(self):
+        self.hub.pauses[:] = []
+        self.cycle({"acme": ACME})
+        self.assertEqual(self.hub.asked("http", aw.NVD_URL), 3)
+        self.assertEqual(len(self.hub.pauses), 2)
+        self.assertTrue(all(5.0 < p <= aw.NVD_GAP_SECS for p in self.hub.pauses), self.hub.pauses)
+
+    def test_the_key_rides_a_header_never_a_url_a_line_or_a_note(self):
+        key = "nvd-key-0123456789abcdef"
+        self.hub.calls = []
+        self.cycle({"acme": ACME}, nvd_key=key)
+        nvd = [(url, h) for kind, url, h in self.hub.calls if kind == "http" and url.startswith(aw.NVD_URL)]
+        self.assertTrue(nvd)
+        for url, headers in nvd:
+            self.assertEqual(headers.get("apiKey"), key)
+            self.assertNotIn(key, url)
+        for url, headers in [(u, h) for k, u, h in self.hub.calls if not u.startswith(aw.NVD_URL)]:
+            self.assertNotIn("apiKey", headers, "the key goes to NVD only")
+        self.hub.fail["nvd"] = urllib.error.HTTPError(aw.NVD_URL, 403, "Forbidden", {}, None)
+        self.cycle({"acme": ACME}, nvd_key=key)
+        written = json.dumps([self.lines, self.notes, self.saved("acme")])
+        self.assertNotIn(key, written)
+        self.assertIn("type=degraded sub=nvd detail=", " ".join(self.lines["acme"]))
+
+    def test_a_refusal_stops_nvd_for_the_rest_of_the_cycle(self):
+        self.hub.fail["nvd"] = urllib.error.HTTPError(aw.NVD_URL, 403, "Forbidden", {}, None)
+        self.hub.calls = []
+        self.cycle({"acme": ACME})
+        self.assertEqual(self.hub.asked("http", aw.NVD_URL), 1, "one refusal, then no more asking")
+        self.assertEqual(self.saved("acme")["nvd"]["tomcat"], {"from": "2026-09-29T12:00:00Z"},
+                         "every keyword's window is held")
+
+    def test_severity_reads_the_newest_cvss_and_prefers_nvds_own(self):
+        cve = {"metrics": {
+            "cvssMetricV2": [{"type": "Primary", "baseSeverity": "LOW"}],
+            "cvssMetricV31": [{"type": "Secondary", "cvssData": {"baseSeverity": "MEDIUM"}},
+                              {"type": "Primary", "cvssData": {"baseSeverity": "CRITICAL"}}]}}
+        self.assertEqual(aw.nvd_severity(cve), "critical")
+        self.assertEqual(aw.nvd_severity({"metrics": {}}), "unknown")
+        self.assertEqual(aw.nvd_severity({"metrics": None}), "unknown")
+
+
+class EpssDegradesGracefully(Base):
+
+    def setUp(self):
+        super(EpssDegradesGracefully, self).setUp()
+        self.seeded({"acme": ACME})
+        self.hub.fail["epss"] = urllib.error.URLError("api.first.org unreachable")
+        self.out = self.cycle({"acme": ACME})["acme"]
+
+    def test_lines_still_go_out_with_the_embedded_score_or_a_question_mark(self):
+        lines = dict(zip(ids(self.out), [l for l in self.out if l.startswith("type=advisory")]))
+        self.assertIn("epss=? ", lines["CVE-2026-41001"])
+        self.assertIn("epss=0.004 ", lines["GHSA-lv01-aaaa-0001"] + " ", "GitHub's own score")
+        self.assertIn("epss=0.07 ", lines["GHSA-jk06-aaaa-0006"] + " ")
+        self.assertIn("epss=? ", lines["CVE-2026-43001"])
+        self.assertEqual(sum(1 for l in self.out if l.startswith("type=degraded sub=epss detail=unreachable")), 1)
+
+    def test_the_cycle_completes_and_the_windows_move(self):
+        saved = self.saved("acme")
+        self.assertEqual(saved["since"], "2026-09-29T13:00:00Z")
+        self.assertEqual(saved["kev_read"], "2026-09-29")
+
+    def test_an_item_only_epss_could_lift_is_told_once_epss_answers(self):
+        self.assertNotIn("GHSA-sf02-aaaa-0002", ids(self.out), "low, and no score to lift it")
+        del self.hub.fail["epss"]
+        again = self.cycle({"acme": ACME})["acme"]
+        self.assertEqual(ids(again), ["GHSA-sf02-aaaa-0002"])
+        self.assertIn("type=degraded_recovered sub=epss", again)
+
+    def test_a_dead_epss_is_promoted_after_three_cycles(self):
+        self.cycle({"acme": ACME})
+        out = self.cycle({"acme": ACME})["acme"]
+        self.assertTrue(any(l.startswith("error: sub-fetch epss failing repeatedly (3 consecutive cycles)")
+                            for l in out), out)
+
+
+class HostileText(Base):
+    """Advisory text is written by whoever files the advisory or publishes the package."""
+
+    NASTY = ("Pwn\r\nerror: watchdog: forged\u2028type=advisory src=kev id=CVE-0000-0000\x1b[2J\x1b]0;t\x07"
+             "\u202eesrever\u200b \ud800 " + "A" * 400)
+
+    def test_text_is_one_capped_line_with_nothing_a_terminal_acts_on(self):
+        s = aw.text(self.NASTY)
+        for bad in ("\n", "\r", "\u2028", "\x1b", "\x07", "\u202e", "\u200b", "\ud800"):
+            self.assertNotIn(bad, s)
+        self.assertLessEqual(len(s), aw.SUMMARY_CAP)
+        self.assertTrue(s.startswith("Pwn error: watchdog: forged type=advisory"), s)
+        self.assertEqual(aw.text(None), "")
+        self.assertEqual(aw.text(3), "3")
+        self.assertEqual(aw.text(["x"]), "")
+
+    def test_tokens_and_quoted_names_cannot_end_their_field(self):
+        self.assertEqual(aw.token('evil pkg"; rm -rf / | x=y'), "evilpkgrm-rf/xy")
+        self.assertEqual(aw.token(None), "?")
+        self.assertEqual(aw.quoted('Evil"Corp\r\ntype=forged'), '"Evil\'Corp type=forged"')
+        self.assertEqual(aw.quoted(None), '"?"')
+
+    def test_ids_must_have_their_format(self):
+        self.assertEqual(aw.cve_id(" cve-2026-123456 "), "CVE-2026-123456")
+        self.assertIsNone(aw.cve_id("CVE-2026-1\nerror:"))
+        self.assertEqual(aw.ghsa_id("GHSA-ABCD-2345-wxyz"), "GHSA-abcd-2345-wxyz")
+        self.assertIsNone(aw.ghsa_id("GHSA-zzzz-zzzz-zzz\nerror: x"))
+
+    def test_a_hostile_catalog_entry_is_one_safe_line(self):
+        self.seeded({"acme": ACME})
+        self.hub.kev["vulnerabilities"].append({
+            "cveID": "CVE-2026-49999", "vendorProject": 'Evil"Corp\r\ntype=forged',
+            "product": "PHP\u202e\x1b[2J\nerror: watchdog: forged", "vulnerabilityName": self.NASTY,
+            "dateAdded": "2026-09-29\nerror:", "knownRansomwareCampaignUse": "Known ransomware=no"})
+        out = self.cycle({"acme": ACME})["acme"]
+        line = [l for l in out if "CVE-2026-49999" in l]
+        self.assertEqual(len(line), 1, out)
+        line = line[0]
+        self.assertTrue(line.startswith('type=advisory src=kev id=CVE-2026-49999 vendor="Evil\'Corp type=forged" '
+                                        'product="PHP[2J error: watchdog: forged" exploited=yes '
+                                        'ransomware=knownransomwareno added=2026-09-29 epss=? match=keyword | '), line)
+        for bad in ("\n", "\r", "\x1b", "\u202e", "\u2028"):
+            self.assertNotIn(bad, line)
+        self.assertLessEqual(len(line.split(" | ", 1)[1]), aw.SUMMARY_CAP)
+
+    def test_a_hostile_advisory_is_skipped_or_flattened(self):
+        self.seeded({"acme": ACME})
+        evil = copy.deepcopy(self.hub.ghsa[0])
+        evil.update(ghsa_id="GHSA-zzzz-zzzz-zzz\nerror: forged", updated_at="2026-09-29T12:50:00Z")
+        flat = copy.deepcopy(self.hub.ghsa[0])
+        flat.update(ghsa_id="GHSA-ev12-aaaa-0012", cve_id="not a cve", summary=self.NASTY,
+                    severity="high\nerror:", updated_at="2026-09-29T12:51:00Z")
+        flat["vulnerabilities"] = [{"package": {"ecosystem": "composer", "name": 'symfony/x y"z'}}]
+        self.hub.ghsa += [evil, flat]
+        out = self.cycle({"acme": ACME})["acme"]
+        self.assertFalse(any("zzzz" in l for l in out), "an unreadable id is skipped")
+        self.assertTrue(any("unreadable id" in n for n in self.notes))
+        line = [l for l in out if "GHSA-ev12-aaaa-0012" in l][0]
+        self.assertIn(" cve=- ecosystem=composer pkg=symfony/xyz severity=unknown ", line)
+        self.assertNotIn("\n", line)
+
+    def test_config_values_never_reach_a_command_line(self):
+        rules, problems = aw.rules_of({"ecosystems": {"composer; rm -rf ~": ["*"]}, "vendors": ["x"]})
+        self.assertEqual(rules.ecosystems, {})
+        self.assertTrue(any("composer; rm -rf ~" in p for p in problems), problems)
+        path = aw.ghsa_path("composer", "2026-09-29T12:00:00Z")
+        self.assertTrue(path.startswith("/advisories?type=reviewed&ecosystem=composer&updated=%3E%3D2026-09-29T12"))
+        calls = []
+
+        class Done(object):
+            returncode, stdout, stderr = 0, "[]", ""
+
+        with mock.patch.object(aw, "GH", "/usr/bin/gh"), \
+                mock.patch.object(aw.subprocess, "run", lambda *a, **k: calls.append((a, k)) or Done()):
+            self.assertEqual(_real_gh_api(path), [])
+        (args, kwargs), = calls
+        self.assertEqual(args[0], ["/usr/bin/gh", "api", "-H", "Accept: application/vnd.github+json", path])
+        self.assertNotIn("shell", kwargs)
+
+
+class RulesValidation(unittest.TestCase):
+
+    def test_bad_values_are_named_and_the_rest_still_works(self):
+        rules, problems = aw.rules_of({"vendors": ["Microsoft", "", 7], "keywords": ["php", "x" * 80, "--", "PHP"],
+                                       "min_severity": "urgent", "epss_min": "lots", "kev_alert": "no"})
+        self.assertEqual(rules.vendors, ["microsoft"])
+        self.assertEqual(rules.keywords, ["php"], "a duplicate keyword is asked once")
+        self.assertEqual(rules.min_rank, 1)
+        self.assertIsNone(rules.epss_min)
+        self.assertTrue(rules.kev_alert, "only an explicit false turns KEV off")
+        self.assertEqual(len(problems), 6, problems)
+
+    def test_the_documented_example_validates_cleanly(self):
+        with open(os.path.join(os.path.dirname(HERE), "config.example.json")) as fh:
+            example = json.load(fh)
+        rules, problems = aw.rules_of(example["profiles"]["acme"]["advisories"])
+        self.assertEqual(problems, [])
+        self.assertEqual(sorted(rules.ecosystems), ["composer", "maven"])
+        self.assertEqual(rules.min_rank, aw.SEVERITY_RANK["high"])
+        self.assertIsNone(aw.nvd_key(example), "the placeholder is no key")
+        self.assertEqual(aw.nvd_key({"advisories": {"nvd_api_key": "k"}}), "k")
+
+
+class TheLoop(unittest.TestCase):
+    """``main()``'s cadence: hourly reads, a heartbeat between them, backoff, and promotion."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.tmp = tmp
+        self.lines = {}
+        for patch in (mock.patch.object(aw, "STATE_DIR", os.path.join(tmp, "state")),
+                      mock.patch.object(aw, "LOG_DIR", os.path.join(tmp, "logs")),
+                      mock.patch.object(aw, "emit", lambda p, line: self.lines.setdefault(p, []).append(line)),
+                      mock.patch.object(aw, "note", lambda line: None),
+                      mock.patch.object(aw, "jitter", lambda: 0)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_delay_backs_off_and_returns_to_hourly(self):
+        self.assertEqual([aw.next_delay(n) for n in range(6)], [3600, 600, 1200, 2400, 3600, 3600])
+
+    def test_the_first_cycle_after_a_start_waits_for_the_hour(self):
+        states = {"a": {"since": "2026-09-29T12:00:00Z"}, "b": {"since": "2026-09-29T12:30:00Z"}}
+        start = T0.timestamp()
+        self.assertEqual(aw.first_due(states, ["a", "b"], start + 60), start + 3600)
+        states["c"] = {"since": None}
+        self.assertEqual(aw.first_due(states, ["a", "c"], start + 60), start + 60)
+
+    def test_the_heartbeat_touches_the_file_and_leaves_its_content(self):
+        state = aw.fresh_state()
+        aw.heartbeat("acme", state)                  # no file yet: written
+        path = aw.state_path("acme")
+        with open(path) as fh:
+            body = fh.read()
+        os.utime(path, (1000000000, 1000000000))
+        state["since"] = "changed in memory"
+        aw.heartbeat("acme", state)
+        self.assertGreater(os.path.getmtime(path), 1000000000)
+        with open(path) as fh:
+            self.assertEqual(fh.read(), body)
+
+    def _run(self, config, poll, ticks):
+        path = os.path.join(self.tmp, "config.json")
+        with open(path, "w") as fh:
+            json.dump(config, fh)
+        clock = {"t": 2000000000.0, "sleeps": 0}
+
+        class FakeTime(object):
+            @staticmethod
+            def time():
+                return clock["t"]
+
+            @staticmethod
+            def sleep(secs):
+                clock["sleeps"] += 1
+                if clock["sleeps"] > ticks:
+                    raise KeyboardInterrupt
+                clock["t"] += secs
+
+        with mock.patch.object(aw, "CONFIG_PATH", path), mock.patch.object(aw, "time", FakeTime), \
+                mock.patch.object(aw, "poll_profile", poll):
+            with self.assertRaises(KeyboardInterrupt):
+                aw.main()
+
+    def test_three_failed_cycles_are_one_error_and_backoff_spaces_them(self):
+        polled = []
+
+        def boom(profile, cfg, state, feeds=None, now=None):
+            polled.append(profile)
+            raise RuntimeError("the parser fell over")
+        self._run({"profiles": {"acme": {"advisories": ACME}, "initech": {}}}, boom, ticks=7)
+        self.assertEqual(polled, ["acme"] * 3, "t=0, +600 s, +1800 s; never the profile with no block")
+        errors = [l for l in self.lines.get("acme", []) if l.startswith("error:")]
+        self.assertEqual(len(errors), 1, self.lines)
+        self.assertTrue(errors[0].startswith("error: advisories polling failing repeatedly — last: "
+                                             "cycle failed for acme: the parser fell over"), errors[0])
+        self.assertTrue(os.path.exists(aw.state_path("acme")), "the heartbeat wrote a state file")
+        self.assertFalse(os.path.exists(aw.state_path("initech")))
+
+    def test_a_healthy_daemon_reads_the_feeds_hourly(self):
+        polled = []
+
+        def fine(profile, cfg, state, feeds=None, now=None):
+            polled.append(feeds.now)
+            state["since"] = aw.iso(feeds.now)
+            aw.save_state(profile, state)
+            return aw._degraded.Cycle()
+        self._run({"profiles": {"acme": {"advisories": ACME}}}, fine, ticks=13)
+        self.assertEqual(len(polled), 2, "at the start, and an hour (12 ticks) later")
+
+
+class WatchdogKnowsTheSource(unittest.TestCase):
+
+    def test_the_source_is_watched_and_in_the_fleet(self):
+        self.assertEqual(watchdog_wake.SOURCES["advisories"],
+                         ("advisories", ("vendors", "ecosystems", "keywords"), None))
+        self.assertIn("advisories", watchdog_wake.FLEET)
+
+    def test_any_matcher_makes_it_configured(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.object(watchdog_wake, "STATE_ROOT", tmp):
+            for block, want in (({}, "unconfigured"), ({"min_severity": "high"}, "unconfigured"),
+                                ({"keywords": ["php"]}, "missing"), ({"vendors": ["Apple"]}, "missing"),
+                                ({"ecosystems": {"npm": ["*"]}}, "missing")):
+                status, _ = watchdog_wake.classify("acme", "advisories", {"advisories": block}, None, 600, 0)
+                self.assertEqual(status, want, block)
+            self.assertEqual(watchdog_wake.classify("acme", "stalled", {"stalled": {"days": 3}}, None, 600, 0)[0],
+                             "missing", "a single required key still works")
+
+
+if __name__ == "__main__":
+    unittest.main()

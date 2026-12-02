@@ -26,6 +26,7 @@ EMITTERS = (
     ("stalled_wake", "stalled"),
     ("watchdog_wake", "watchdog"),
     ("schedule_wake", "schedule"),
+    ("advisories_wake", "advisories"),
 )
 
 
