@@ -207,12 +207,16 @@ def main():
     src = meta["sources"]
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    # "partial" = the poll hit its read cap even in 1-minute slices. Its rows are still analyzed
-    # (a flood must not hide what was read), and the source is listed in truncated_sources.
-    ok_src = lambda name: src.get(name, {}).get("status") in ("ok", "partial")
+    # Two predicates, on purpose:
+    # - has_data: "ok" or "partial" (the poll hit its read cap even in 1-minute slices). Rows are
+    #   loaded and analyzed either way, so a flood can't hide what was read.
+    # - full_ok: strictly "ok". Only a complete Graph read may stand in for the unified-audit-log
+    #   copy. When Graph is partial, the audit-log logins and directory events are analyzed too.
+    has_data = lambda name: src.get(name, {}).get("status") in ("ok", "partial")
+    full_ok = lambda name: src.get(name, {}).get("status") == "ok"
 
     def data(name):
-        if not ok_src(name):
+        if not has_data(name):
             return []
         return load(os.path.join(run, name.replace(":", "_").replace(".", "_") + ".json"), [])
 
@@ -244,7 +248,7 @@ def main():
                           if p.get("result") in ("reportOnlyFailure", "reportOnlyInterrupted")]}
 
     signins, sps = [], []
-    graph_signins = ok_src("graph:signins")
+    graph_signins = full_ok("graph:signins")   # complete Graph read: no audit-log fallback needed
     for name, kind, dest in (("graph:signins", "interactiveUser", signins),
                              ("graph:signins_ni", "nonInteractiveUser", signins),
                              ("graph:signins_sp", "servicePrincipal", sps)):
@@ -256,8 +260,15 @@ def main():
     aad_fresh = [e for e in ual_aad if fresh("u:" + str(e.get("Id")))]
     other_fresh = [e for e in ual_other if fresh("u:" + str(e.get("Id")))]
     if not graph_signins:
+        # Graph missing or partial: add the audit log's logins, skipping any already present
+        # from a partial Graph read (same user, same second, same IP).
+        have = {(s["user"], str(s["ts"] or "")[:19], s["ip"]) for s in signins if s["kind"] == "interactiveUser"}
         for e in aad_fresh:
             if e.get("Operation") not in LOGIN_OPS:
+                continue
+            key = ((e.get("UserId") or "")[:128].lower(), str(e.get("CreationTime") or "")[:19],
+                   e.get("ClientIP") or e.get("ActorIpAddress"))
+            if key in have:
                 continue
             signins.append({"kind": "interactiveUser", "user": (e.get("UserId") or "")[:128].lower(), "ts": e.get("CreationTime"),
                             "ok": e.get("Operation") == "UserLoggedIn", "code": None,
@@ -282,7 +293,9 @@ def main():
 
     out = {"run_dir": run, "window_from": meta["window_from"], "window_to": meta["window_to"],
            "poll_status": meta.get("status"), "sources": {k: v["status"] for k, v in src.items()},
-           "signin_source": "graph" if graph_signins else "unified-audit", "baseline_bootstrap": bootstrap,
+           "signin_source": ("graph" if graph_signins else
+                             "graph+unified-audit" if has_data("graph:signins") else "unified-audit"),
+           "baseline_bootstrap": bootstrap,
            # Sources the poll could read only in part: treat as High until explained (a flood
            # large enough to overflow 1-minute slices is itself an attack signal).
            "truncated_sources": sorted(k for k, v in src.items() if v.get("status") == "partial")}
@@ -462,7 +475,9 @@ def main():
             targets_ = [t.get("userPrincipalName") or t.get("displayName") for t in d.get("targetResources") or []]
             directory.append({"ts": d.get("activityDateTime"), "activity": act, "category": d.get("category"),
                               "actor": actor, "targets": targets_[:5], "result": d.get("result")})
-    if not ok_src("graph:directory"):
+    if not full_ok("graph:directory"):
+        # Graph directory audits missing or partial: add the audit log's directory events too.
+        # A change may then be listed twice (once from each feed); over-reporting beats missing it.
         for e in aad_fresh:
             op = e.get("Operation") or ""
             if op not in LOGIN_OPS and any(k.lower() in op.lower() for k in DIRECTORY_KEYS):
