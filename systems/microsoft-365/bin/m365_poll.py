@@ -261,7 +261,13 @@ def run(cred, frm, to):
             # beta trouble must not blind the core signal: fall back to v1 (fewer fields)
             data, st, note2 = graph_pages(gtok, f"{GRAPH}/auditLogs/signIns?$filter={window}&$top=999".replace(" ", "%20"))
             note = f"v1 fallback (beta: {note}) {note2}".strip()
-        if st == 200:
+        if st == 200 and "stopped at" in (note or ""):
+            # A capped read must never pass as complete: rows past the cap would be lost when the
+            # watermark moves, and a flood of noise could push real events behind it. Keep what
+            # was read, fail the run loudly, and hold the watermark so the window is re-read.
+            save(name, data, "partial", f"TRUNCATED, watermark held: {note}. Raise the limit or shorten the window.")
+            unexpected.append(name)
+        elif st == 200:
             save(name, data, "ok", note)
         elif st == 403 and licensed_only:
             save(name, None, "unlicensed", note)

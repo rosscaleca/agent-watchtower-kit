@@ -280,6 +280,15 @@ def cmd_stats(months=6, kind="interactive"):
     return 0
 
 
+def _csv_safe(v):
+    """Neutralise spreadsheet formulas. Usernames, user agents and app names in sign-in logs
+    can be set by an attacker, and a cell starting with = + - @ (or a tab or CR) runs as a
+    formula when the export is opened in Excel or Sheets."""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
 def cmd_export_csv(out, d_from=None, d_to=None, kind="all"):
     con = db()
     types = TYPE_ARG[kind] + (["servicePrincipal"] if kind == "all" else [])
@@ -295,7 +304,7 @@ def cmd_export_csv(out, d_from=None, d_to=None, kind="all"):
         w.writerow(COLS + EXTRA)
         n = 0
         for r in con.execute(q + " ORDER BY createdDateTime", args):
-            w.writerow(r)
+            w.writerow([_csv_safe(v) for v in r])
             n += 1
     print(f"export {out}: {n} rows")
     return 0
