@@ -75,6 +75,32 @@
         "kev_alert": true,
         "epss_min": 0.1
       },
+      "status": {
+        "_comment": "Illustrative values only: replace them with the services this profile actually depends on. Wakes when a provider's public status page opens an incident in a part named here (one line), when a later change makes an open incident match (one state=update line), and when an incident this profile was told about is resolved. Public feeds, read every 5 minutes by one daemon for every profile. Providers: cloudflare, anthropic, openai, github, atlassian, tailscale, zoom, twilio, eset (Statuspage; atlassian reads its product pages, `page`, default jira-software, confluence, bitbucket), slack, google-workspace, gcp (`regions`), aws (`regions`, `services`), azure, datadog (`site`, default us1). `components` and `keywords` are case-insensitive globs; {} means every incident. `min_impact` (default minor) drops incidents below it; an unknown impact is never dropped. `maintenance: true` tells a maintenance when it starts. The first look at each feed mutes what is open; an incident already resolved then and reopened later is told as new. See docs/systems/status.md.",
+        "providers": {
+          "cloudflare": {
+            "components": [
+              "CDN/Cache",
+              "Workers*",
+              "DNS*"
+            ]
+          },
+          "gcp": {
+            "regions": [
+              "us-central1",
+              "europe-west1"
+            ]
+          },
+          "openai": {
+            "keywords": [
+              "API"
+            ]
+          },
+          "slack": {}
+        },
+        "min_impact": "major",
+        "maintenance": false
+      },
       "schedule": {
         "_comment": "Machine-local times; at-most-once per day per name, catch-up on resume. What a named wake MEANS is the session playbook's business.",
         "entries": [

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Datadog US1 Status - Incident History</title>
+    <link>https://status.datadoghq.com</link>
+    <description>Incident history for Datadog US1 Status</description>
+    <lastBuildDate>Tue, 24 Nov 2026 21:32:29 +0000</lastBuildDate>
+    <atom:link href="https://status.datadoghq.com/history.rss" rel="self"></atom:link>
+    <item>
+      <title>Delayed Metrics</title>
+      <link>https://status.datadoghq.com/1ead0bf2-469e-4470-8446-cea9d8609e11</link>
+      <guid isPermaLink="true">https://status.datadoghq.com/1ead0bf2-469e-4470-8446-cea9d8609e11</guid>
+      <pubDate>Tue, 24 Nov 2026 21:32:29 +0000</pubDate>
+      <category>incident</category>
+      <description>&lt;p&gt;&lt;small&gt;Nov 24, 21:32 UTC&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Resolved&lt;/strong&gt; - The issue is now resolved. &lt;/p&gt;&lt;p&gt;&lt;small&gt;Nov 24, 21:18 UTC&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Identified&lt;/strong&gt; - We identified the issue and are rolling out mitigations. &lt;/p&gt;</description>
+    </item>
+    <item>
+      <title>Delayed Monitors CI Test Notifications</title>
+      <link>https://status.datadoghq.com/54f5bd3c-d0ad-4f0d-a4c8-18bcff0ce6f9</link>
+      <guid isPermaLink="true">https://status.datadoghq.com/54f5bd3c-d0ad-4f0d-a4c8-18bcff0ce6f9</guid>
+      <pubDate>Tue, 24 Nov 2026 17:03:18 +0000</pubDate>
+      <category>incident</category>
+      <description>&lt;p&gt;&lt;small&gt;Nov 24, 17:03 UTC&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Resolved&lt;/strong&gt; - The issue is now resolved. &lt;/p&gt;&lt;p&gt;&lt;small&gt;Nov 24, 16:39 UTC&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Monitoring&lt;/strong&gt; - We have implemented a fix, recovery has completed - we are now monitoring the issue. &lt;/p&gt;</description>
+    </item>
+    <item>
+      <title>Delayed APM Spans data</title>
+      <link>https://status.datadoghq.com/ce52bd2e-a177-4b26-aa72-c4b136e7468d</link>
+      <guid isPermaLink="true">https://status.datadoghq.com/ce52bd2e-a177-4b26-aa72-c4b136e7468d</guid>
+      <pubDate>Mon, 23 Nov 2026 20:38:32 +0000</pubDate>
+      <category>incident</category>
+      <description>&lt;p&gt;&lt;small&gt;Nov 23, 20:38 UTC&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Resolved&lt;/strong&gt; - The issue is now resolved. &lt;/p&gt;&lt;p&gt;&lt;small&gt;Nov 23, 18:24 UTC&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Monitoring&lt;/strong&gt; - We have applied a mitigation, delays have stabilized, and we are monitoring recovery. &lt;/p&gt;</description>
+    </item>
+  </channel>
+</rss>

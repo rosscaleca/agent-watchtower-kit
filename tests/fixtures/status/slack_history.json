@@ -1,0 +1,45 @@
+[
+ {
+  "id": 1583,
+  "title": "Trouble loading Slack and saving changes.",
+  "type": "incident",
+  "status": "resolved",
+  "url": "https://slack-status.com/2026-11/b8bb993128ac94f5",
+  "date_created": "2026-11-11T07:24:01-08:00",
+  "date_updated": "2026-11-11T10:58:05-08:00",
+  "notes": [
+   {
+    "body": "<p>We're investigating a new incident.&nbsp;<br><br>Some users may be experiencing delays when loading Slack and when using Slack features. We're working to un…",
+    "date_created": "2026-11-11T07:24:01-08:00"
+   },
+   {
+    "body": "<p>We are investigating an issue where some customers may encounter various errors across Slack, including failures when loading the app, saving preferences or…",
+    "date_created": "2026-11-11T07:29:54-08:00"
+   }
+  ],
+  "services": [
+   "Connectivity",
+   "Messaging",
+   "Apps/Integrations/APIs",
+   "Workspace/Org Administration"
+  ]
+ },
+ {
+  "id": 1582,
+  "title": "Slack Real-Time Connection Disruption",
+  "type": "incident",
+  "status": "resolved",
+  "url": "https://slack-status.com/2026-10/58a30c7fc8aa3e80",
+  "date_created": "2026-10-22T11:50:50-07:00",
+  "date_updated": "2026-10-22T11:50:50-07:00",
+  "notes": [
+   {
+    "body": "<p>Some Slack customers experienced disrupted real-time connections, delayed message delivery, and errors loading conversation history on October 22, 2026, sta…",
+    "date_created": "2026-10-22T11:50:50-07:00"
+   }
+  ],
+  "services": [
+   "Messaging"
+  ]
+ }
+]

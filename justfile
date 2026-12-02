@@ -1,13 +1,13 @@
 set shell := ["bash", "-cu"]
 
 repo := justfile_directory()
-sources := "github jira bitbucket inbox schedule watchdog stalled advisories"
+sources := "github jira bitbucket inbox schedule watchdog stalled advisories status"
 
 # List recipes
 default:
     @just --list
 
-# Install and start launchd daemons (all, or one: `just install github`)
+# Install and start launchd daemons (all, or one: `just install github`, `just install status`)
 install source="all":
     #!/usr/bin/env bash
     set -euo pipefail
