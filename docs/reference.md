@@ -34,17 +34,27 @@ unverified.
   product glob, by keyword, or by the packages GitHub lists for that CVE), GitHub's *reviewed*
   advisories per ecosystem through `gh api` (new = published or reviewed at or after the window's
   floor, since an advisory first published unreviewed becomes matchable when it is reviewed),
-  NVD's CVE API by keyword (CPE vendor/product when NVD has analysed the CVE, else a whole word of
-  the description), and FIRST's EPSS score as enrichment only. Hourly (`POLL_SECS`, plus up to 5
+  NVD's CVE API by keyword (the vendor/product of a CPE NVD marks vulnerable, not the platform it
+  runs on, when NVD has analysed the CVE; else a whole word of the description), and FIRST's EPSS
+  score as enrichment only. Hourly (`POLL_SECS`, plus up to 5
   minutes of jitter); a cycle with a hole is retried after 10 minutes, doubling back to hourly.
   Between reads the loop touches each profile's state file every 5 minutes, so the watchdog's
-  10-minute stale threshold applies unchanged; `since` in the file is the last completed read.
+  10-minute stale threshold applies unchanged; `since` in the file is the last completed read. The
+  state is also written once when the daemon first loads a profile, so the build marker the
+  watchdog compares is this process's from the first tick, not an hour later. A block that names
+  only invalid matchers keeps a fresh state file too (the watchdog counts it as configured), and is
+  told once per start as `error: advisories: nothing in the block can be matched — <why>`.
   **First look seeds silently, per slice**: the KEV catalog as it stands is remembered and a GHSA
   or NVD window starts at that moment; the same holds for an ecosystem or keyword added later, and
-  for `kev_alert` turned on later. Each GHSA and NVD window then re-reads its last 2 hours every
-  cycle for indexing lag, and `seen` (`_seen`, per profile: `kev:` every catalog entry, `ghsa:` and
-  `cve:` what was announced) absorbs the repeat; an NVD match on a CVE a GHSA line announced is
-  not announced again. With the memory intact every listed entry is remembered; for a memory partly
+  for `kev_alert` turned on later or back on (the KEV look is forgotten while it is off). Each GHSA
+  and NVD window then re-reads its last 2 hours every cycle for indexing lag, and `seen` (`_seen`,
+  per profile: `kev:` every catalog entry, `ghsa:` and `cve:` what was announced, `cve:` for a KEV
+  line too) absorbs the repeat; an NVD match on a CVE a KEV or GHSA line announced is not
+  announced again (a KEV line and a GHSA line for one CVE are both told, on purpose). A match below
+  `min_severity` that KEV or EPSS could still lift, in a cycle where that feed failed, is neither
+  told nor dropped: its window keeps its floor and re-reads from that match (`resume`) until the
+  feed answers and it is judged, so an outage longer than the overlap loses nothing and lets no
+  unknown through. With the memory intact every listed entry is remembered; for a memory partly
   lost, an unremembered KEV entry added 7 or more days before the last complete look is adopted
   silently (positive evidence it predates the look), and a state with no catalog memory at all
   looks again silently, so a lost memory never replays the catalog. A look is not complete while an
@@ -52,9 +62,11 @@ unverified.
   never adopts it. A line is recorded once written and the windows move after every line is, so a write
   that fails loses nothing. A feed that fails is `degraded sub=kev|ghsa|ghsa-xref|nvd|epss` and
   holds its window; NVD refusing for rate (403, 429, 503) is not asked again that cycle. GitHub
-  advisory pages are read by keyset on `updated_at`, 10 pages of 100 per ecosystem a cycle; a
-  bigger burst resumes next cycle from where it stopped, with the same floor, so it delays and
-  never drops. Advisory text is attacker-influenced: it reaches a line flattened, stripped of
+  advisory pages are read by keyset on `updated_at`, 10 pages of 100 per ecosystem a cycle, and
+  NVD's 5 pages of 200 per keyword in its own publication order; a bigger burst resumes next cycle
+  from where it stopped, with the same floor, so it delays and never drops. The one exception is a
+  full GitHub page updated inside one second: the keyset steps past that second and says so once
+  as `degraded sub=ghsa`. Advisory text is attacker-influenced: it reaches a line flattened, stripped of
   controls and capped, ids are format-checked, and nothing fetched reaches a command line. The
   operator's view: [systems/advisories.md](systems/advisories.md).
 - **`stalled` polls for the ABSENCE of change**: every other source emits on an event, so
@@ -735,9 +747,14 @@ changes nothing on any host until that host pulls **and reloads**. Per host:
 ```sh
 git -C <checkout> pull --ff-only origin main
 just test                       # before touching launchd, not after
+just install advisories         # once, on a host upgrading from before the advisories source
 for s in github jira bitbucket inbox schedule watchdog advisories; do
   launchctl kickstart -k "gui/$(id -u)/com.watchtower.$s"; done
 ```
+
+A pull that adds a source adds no launchd job: `kickstart` of a job that was never installed fails,
+and the daemon never runs. Run `just install <source>` once for it first, from a shell where its
+tools resolve (`just install` bakes that shell's PATH into the plist, as above).
 
 Then verify in this order: every job has a fresh pid; `daemon-<source>.log` shows
 `resumed` for each source (a live pid is not a polling daemon); no `error:` lines in the

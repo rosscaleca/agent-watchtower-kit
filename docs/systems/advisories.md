@@ -12,7 +12,7 @@ with no `advisories` block gets nothing. The daemon's design is in the
 |---|---|---|---|
 | **CISA Known Exploited Vulnerabilities (KEV)** | Exploited in the wild: the CVE was not in the catalog at the last look | `vendors`: a case-insensitive glob on the entry's vendor or product. `keywords`: a whole word of either. `ecosystems`: the packages GitHub lists for the same CVE | One JSON document (about 2 MB) |
 | **GitHub Advisory Database**, reviewed advisories | Newly published, or newly reviewed, for a package | `ecosystems`: ecosystem → package globs | `gh api /advisories` per ecosystem, by update time |
-| **NVD CVE API 2.0** | Newly published CVE | `keywords`: the CPE vendor or product once NVD has analysed the CVE, otherwise a whole word of its description | Per keyword, by publication time. Only for a profile with `keywords` |
+| **NVD CVE API 2.0** | Newly published CVE | `keywords`: once NVD has analysed the CVE, the vendor or product of a CPE it marks vulnerable (not the platform the product runs on); otherwise a whole word of its description | Per keyword, by publication time. Only for a profile with `keywords` |
 | **FIRST EPSS** | Probability of exploitation in the next 30 days | Added to every line; can lift a low-severity item (`epss_min`) | One batch lookup for the CVEs about to be announced |
 
 Everything is public and read-only. A question that several profiles share is asked once per
@@ -29,8 +29,8 @@ cycle.
 
 **The first look announces nothing.** On a fresh install, the daemon remembers the KEV catalog as
 it stands, and each GitHub and NVD window starts at that moment. The same applies to an ecosystem
-or keyword added later, and to `kev_alert` switched on later. From then on, only what is new is
-announced.
+or keyword added later, and to `kev_alert` switched on later or back on (the daemon forgets its KEV
+look while `kev_alert` is off). From then on, only what is new is announced.
 
 ## Configuration
 
@@ -50,15 +50,18 @@ Per profile, in `~/.config/watchtower/config.json`:
 
 | Key | Meaning | Default |
 |---|---|---|
-| `vendors` | KEV only. Case-insensitive globs, matched against the entry's vendor **or** product: `Microsoft`, `Fortinet`, `Cisco*`, `Exchange*` | none |
+| `vendors` | KEV only. Case-insensitive globs, matched against the entry's vendor **or** product: `Microsoft`, `Fortinet`, `Cisco*`, `Exchange*`. A single string is read as a list of one | none |
 | `ecosystems` | GitHub ecosystem → package globs. Ecosystems: `actions`, `composer`, `erlang`, `go`, `maven`, `npm`, `nuget`, `other`, `pip`, `pub`, `rubygems`, `rust`, `swift`. Package names are written as the ecosystem writes them: `vendor/package` (composer), `group:artifact` (maven), `@scope/name` (npm). Matching is case-insensitive, and pip names are normalised (`Foo_Bar` is `foo-bar`). These globs also match KEV entries, through the packages GitHub lists for the CVE | none |
-| `keywords` | NVD by keyword, and a whole word of a KEV entry's vendor or product | none |
+| `keywords` | NVD by keyword, and a whole word of a KEV entry's vendor or product. A single string is read as a list of one | none |
 | `min_severity` | `low`, `medium`, `high` or `critical`. GitHub and NVD lines below it are dropped unless the CVE is in KEV, or its EPSS is at least `epss_min`. An unknown severity is never dropped | `low` |
-| `kev_alert` | `false` turns KEV lines off. KEV still sets `exploited=` on the other lines | `true` |
+| `kev_alert` | `false` turns KEV lines off. KEV still sets `exploited=` on the other lines. Switched back on, it seeds silently: nothing added while it was off is announced | `true` |
 | `epss_min` | 0 to 1. A below-`min_severity` item with at least this EPSS is announced anyway | none |
 
 A bad entry is skipped, and the daemon log (`daemon-advisories.log`) says why. A block with no
-vendor, ecosystem or keyword left after validation means the profile is not watched.
+vendor, ecosystem or keyword left after validation means the profile is not watched. If the block
+named one, but none of them was valid, the profile's log gets one
+`error: advisories: nothing in the block can be matched — <why>` line each time the daemon starts,
+and the profile's state file is kept fresh, so the watchdog does not report the daemon missing.
 
 Optional, top-level (one daemon, one key):
 
@@ -85,9 +88,10 @@ Review the block when the stack changes.
    paste it into the top-level `advisories.nvd_api_key` in the config file (mode 600), from your
    own terminal. It never goes through a session. Without a key, NVD is asked once every 6
    seconds, which is enough for a handful of keywords.
-4. **Add the profile's block.** The next hourly cycle seeds it. `daemon-advisories.log` shows a
-   `first look` note per feed. `just status` shows `advisories/<profile>` with a `since` less than
-   about an hour old.
+4. **Add the profile's block.** The daemon reads the config every 5 minutes, and seeds a new
+   profile's block within that tick; an ecosystem or keyword added to a block that is already
+   watched is seeded at the next hourly cycle. `daemon-advisories.log` shows a `first look` note per
+   feed. `just status` shows `advisories/<profile>` with a `since` less than about an hour old.
 5. **Arm the session's watch** on `<profile>-advisories.log` (`/wake-watchers <profile>`).
 
 ## Event lines
@@ -102,7 +106,8 @@ type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high expl
 - `id` is the lookup key: `https://github.com/advisories/<GHSA id>`,
   `https://nvd.nist.gov/vuln/detail/<CVE>`, or the KEV catalog entry for that CVE.
 - `exploited` is `yes` if the CVE is in KEV and `no` if not. It is `?` when KEV could not be read
-  this cycle.
+  this cycle; such a line passed `min_severity` on its own. A match below it waits for KEV instead
+  (see Gotchas).
 - `match` (KEV) says why the line reached this profile. `via` (NVD) is `cpe` for an analysed CVE
   and `text` for a description match.
 - `ransomware=known` is CISA's flag that the CVE has been used in ransomware campaigns.
@@ -112,6 +117,11 @@ type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high expl
 - A failed feed is `type=degraded sub=kev|ghsa|ghsa-xref|nvd|epss`, paired with
   `degraded_recovered`. After 3 failing cycles it becomes `error: sub-fetch <sub> failing
   repeatedly`. A whole cycle that keeps failing is `error: advisories polling failing repeatedly`.
+  Two reads that answered but could not be read whole are holes too: a full GitHub page updated
+  inside one second (`sub=ghsa`, once per second), and an NVD read cut short and not in publication
+  order (`sub=nvd`).
+- `error: advisories: nothing in the block can be matched — <why>`: the block names vendors,
+  ecosystems or keywords, and none is valid. Once per daemon start.
 
 ## How a session should act
 
@@ -159,8 +169,23 @@ type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high expl
 - **Vendor products are not packages:** Windows, Exchange, iOS or FortiOS are not in GitHub's
   database. They arrive through KEV (exploited) or NVD keywords (published).
 - **Once per profile:** each advisory is announced once. A later severity change, or a rising
-  EPSS, does not announce it again. Withdrawn advisories and rejected CVEs are skipped.
-- **After downtime:** KEV catches up fully. GitHub resumes where its window stopped, at up to
-  1,000 advisories per ecosystem per hour. An NVD window is cut to NVD's 120-day limit.
+  EPSS, does not announce it again. Withdrawn advisories and rejected CVEs are skipped. A CVE
+  announced by KEV or GitHub is not announced again by NVD. A KEV line and a GitHub line for one
+  CVE are both sent: one says it is exploited, the other names the package.
+- **KEV or EPSS down:** a GitHub or NVD match below `min_severity` that KEV (`exploited`) or EPSS
+  (`epss_min`) could still lift is neither announced nor dropped while that feed is down. Its
+  window keeps its place, and the match is judged, once, when the feed answers, however long the
+  outage (within NVD's 120-day limit). The window re-reads from that match every cycle, so if more
+  than 1,000 items follow it, the rest are delayed until the feed answers, never dropped. A match
+  that passes the bar anyway goes out at once, with `exploited=?` or GitHub's own score (else
+  `epss=?`).
+- **After downtime:** KEV catches up fully. GitHub and NVD resume where their windows stopped, at
+  up to 1,000 advisories per ecosystem, or CVEs per keyword, per hour. An NVD window is cut to
+  NVD's 120-day limit.
+- **GitHub bursts inside one second:** GitHub's advisories are paged by update time, to the
+  second. When more than 100 advisories in one ecosystem share one second (a bulk re-touch), the
+  read steps past that second after the first 100, and says so once as `degraded sub=ghsa`. Most
+  such bursts are old advisories, which are not announced anyway; a new one inside the burst is
+  missed.
 - **The first look announces nothing**, by design. To see what a new profile would have matched
   recently, read the feeds directly; the daemon will not replay history.
