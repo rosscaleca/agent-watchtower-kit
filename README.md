@@ -98,6 +98,7 @@ The hook blocks turn-end at most once per event, and it fails open: any error in
 | `templates/pm-project/` | A starting directory for a per-client coordinator ("PM") session: its `CLAUDE.md` and context files |
 | `launchd/` | The plist template `just install` fills in for each source |
 | `docs/` | The [PM charter](docs/pm-charter.md), the [worker conventions](docs/worker-conventions.md), the [rules for agents' email](docs/agent-email.md), [setting up the agent's own Jira account](docs/atlassian-service-account.md), [monitoring by system](docs/systems/README.md) (Microsoft 365, Datadog/AWS, ESET PROTECT, [vulnerability advisories](docs/systems/advisories.md), [provider status](docs/systems/status.md) and the event sources), and the detailed [reference](docs/reference.md) |
+| `systems/` | Read-only monitoring scripts a session runs on its hourly wakes, one folder per system: [`microsoft-365/`](systems/microsoft-365/README.md) (sign-ins, audit log, daily posture) |
 | `config.example.json` | An example profile configuration |
 | `tests/` | The unit tests, run under an audit that fails if any test touches the live state or logs |
 

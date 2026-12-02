@@ -122,8 +122,11 @@ Steps 1–5 are the tenant admin's; the session does the rest, on the admin's wo
      GUID. Record its expiry; the daily snapshot warns 30 days ahead.
 5. **Write the credential file** with the setup helper, run by the admin in their own terminal
    (not through a Claude pane). It prompts for the tenant and client IDs, reads the secret
-   without echoing it, refuses to overwrite, and writes `~/.config/<seat>/m365.json` at
-   mode 600. Use a separate path per seat: two seats must never share one credential file.
+   without echoing it, refuses to overwrite, and writes
+   `~/.config/m365-monitor/<seat directory name>.json` at mode 600, or the path in
+   `M365_CRED` if set. Each seat gets its own file by default: two seats must never share one
+   credential file. The scripts are in
+   [`systems/microsoft-365/`](../../systems/microsoft-365/README.md).
 6. **Probe**: `m365_poll.py --probe` lists which sources this app can read.
 7. **Start audit delivery**: `m365_poll.py --start-subscriptions`, once, on the admin's word.
 8. **Record the break-glass accounts** in `state/breakglass.json`. Any sign-in attempt on them,
@@ -150,7 +153,7 @@ the session reads the underlying records and only then decides. When in doubt, i
 |---|---|
 | Successful sign-in from a network or country new to the user, not explained by their pattern | **Critical** |
 | A token accepted (or presented and refused) from a network new to the user: stolen-token replay bypasses MFA | **Critical** |
-| Password accepted but stopped only by MFA, conditional access or a disabled account, from an unknown network: someone has the password | **Critical** |
+| Password accepted but stopped only by MFA or conditional access, from an unknown network: someone has the password. (A disabled account, `50057`, counts as an ordinary failure: it doesn't prove the password was right.) | **Critical** |
 | Mailbox **send** from a network new to that mailbox, or a read alongside a sign-in signal | **Critical** |
 | An inbox rule that forwards or redirects mail outside the organization | **Critical** |
 | An app credential used from a network new to that app | **Critical** |

@@ -1,0 +1,5 @@
+{
+  "_comment": "Copy to <seat>/state/thresholds.json. 24-hour failure lines for m365_summarize.py: interactive sign-in failures, and non-interactive CREDENTIAL failures only. Set each to about twice the tenant's normal day. These are the defaults used when the file is absent.",
+  "failures_24h": 25,
+  "failures_24h_ni": 10
+}
