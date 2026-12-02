@@ -100,10 +100,13 @@ unverified.
   above `min_impact` not yet told this open period are each one `state=update`; its resolution is one
   `state=resolved` only for a profile that was told; nothing else is said (a told incident spreading
   to another named part included). An Azure component names a whole category, and an Azure keyword
-  that names a region skips a run a compass word or a region's number (one digit 2 to 9 standing
-  alone, not followed by a time word, "services" or "percent") extends across whitespace (`Central US` is not
-  South Central US, and `East US` is not "the East US 2 region", but `Central US` is in "West US,
-  Central US" and "Central US 2 hours ago"); a bare glob like `S*` or `*` names no region. A Datadog
+  that names a region skips a run a compass word, or a number making it one of today's numbered
+  regions (`AZURE_NUMBERED_REGIONS`: East US 2, West US 2, West US 3, Australia Central 2, …) and not
+  a time, duration or percentage, extends across whitespace (`Central US` is not South Central US,
+  and `East US` is not "the East US 2 region" or "East US 2 services degraded", but `East US` is in
+  "East US 2 hours ago" and `Central US` in "Central US 3 services" and "West US, Central US"); a
+  numbered region not yet listed wakes its base region's keyword (a false wake, never a silent
+  miss); a bare glob like `S*` or `*` names no region. A Datadog
   `Update` entry is not a status; the status is read from the whole description. `seen` (`_seen`, per profile, keyed `<slice>:<id>:<state>` with a cap per slice,
   open incidents touched last so a cap evicts resolved memory first) dedupes across restarts. Feeds that list only what is open
   (Slack, AWS, Azure, Statuspage's `scheduled-maintenances/active.json`) resolve an incident absent

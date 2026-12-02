@@ -33,9 +33,11 @@ Public, read-only feeds, each fetched ONCE per cycle however many profiles read 
                leaves the feed is resolved. ``components`` match whole category names (services AND
                regions: "Central US" is not "South Central US"); ``keywords`` match words of the title
                and description, and one naming a region (a compass word) skips a run that a compass
-               word or a region's number (one digit 2-9 standing alone) extends across whitespace
+               word, or a number making it one of AZURE_NUMBERED_REGIONS, extends across whitespace
                ("South Central US", "East US 2", "the East US 2 region"; but "West US, Central US"
-               lists two, and "Central US 2 hours ago" is Central US). Its guid is a slug of the
+               lists two, and "East US 2 hours ago" and "Central US 3 services" are East US and
+               Central US). A numbered region not yet listed reads as its base region: a false wake,
+               never a silent miss. Its guid is a slug of the
                title, so the id is the guid and the item's start (``pubDate``): a later outage with
                the same title is a new incident.
   datadog      ``history.rss`` per site (``site``: us1, us3, us5, eu, ap1, ap2, us1-fed). One item per
@@ -551,28 +553,55 @@ class Item(object):
 
 
 #: Words that extend an Azure region's name: "Central US" is not "South Central US", and "East US" is
-#: not "East US 2" (a following number extends it too).
+#: not "East US 2" (a following number extends it too, into a numbered region: AZURE_NUMBERED_REGIONS).
 COMPASS = ("north", "south", "east", "west", "central", "northeast", "northwest", "southeast", "southwest")
 #: A wildcard at a pattern's edge: that side is the user's to widen ("East US*" reaches "East US 2").
 _WILD = "*?[]"
-#: A number that is part of a region's name ("East US 2", "West US 3", "Australia Central 2"): one
-#: digit, 2 to 9.
-_REGION_NUMBER = re.compile(r"[2-9]")
-#: A word after such a digit that makes it a duration, a time or a count instead ("Central US 2 hours
-#: ago", "in Central US 3 services", "Central US 5 percent"). Only time words, "service(s)" and
-#: "percent": a region's own nouns ("East US 2 region", "zone", "customers", "users", "subscriptions")
-#: follow the region's name far more often than a count, so after them the digit stays the region's.
+#: Today's Azure regions whose display name ends in a number, lower case (matched case-insensitively,
+#: on the text's words). A number after a region run extends it ONLY into one of these: "East US 2" is
+#: not East US, but "Central US 3 services" and "East US 10" are Central US and East US. Early-access
+#: variants end in "EUAP", not a number ("East US 2 EUAP" is still East US 2 by its "2"). The China
+#: regions belong to Azure operated by 21Vianet, a separate cloud with its own status page, so this
+#: feed is not expected to carry them; listed so a "China East" keyword is never taken by "China East
+#: 2". The failure direction: a numbered region Azure opens before this list is updated reads as its
+#: base region ("<Region> N" matches "<Region>"), a false wake, never a silent miss.
+AZURE_NUMBERED_REGIONS = frozenset((
+    "east us 2", "west us 2", "west us 3", "australia central 2",
+    "china east 2", "china east 3", "china north 2", "china north 3",
+))
+#: A word after a region's number that makes it a duration, a time or a percentage instead ("East US 2
+#: hours ago", "East US 2 percent of calls"): time words, and "percent", since a number before
+#: "percent" is never part of a region's name, and reading it as one would turn "East US 2 percent of
+#: calls failed" into a silent miss of East US. Any other word, a noun included, leaves the number the
+#: region's: "the East US 2 region", "East US 2 services degraded".
 UNITS = ("h", "hr", "hrs", "hour", "hours", "m", "min", "mins", "minute", "minutes", "s", "sec", "secs",
-         "second", "seconds", "ms", "day", "days", "week", "weeks", "utc", "gmt", "am", "pm", "service",
-         "services", "percent")
+         "second", "seconds", "ms", "day", "days", "week", "weeks", "utc", "gmt", "am", "pm", "percent")
+
+
+def _numbered(run, number):
+    """Do the run's last words and ``number`` name a numbered Azure region? ``"East US" + "2"`` does;
+    so does ``"Compute East US" + "2"`` (its last two words); ``"Central US" + "3"`` does not."""
+    names = [w[0] for w in run] + [number[0]]
+    return any(" ".join(names[k:]) in AZURE_NUMBERED_REGIONS for k in range(len(names) - 1))
+
+
+def _quantity(text, words, j):
+    """Is the number ``words[j]`` a time, a duration or a percentage, by what follows it: ":30" or "%"
+    at once, or a UNITS word after whitespace alone ("2 hours", "2 percent")?"""
+    end = words[j][3]
+    if re.match(r":\d|%", text[end:end + 2]):
+        return True
+    unit = words[j + 1] if j + 1 < len(words) else None
+    return unit is not None and unit[0] in UNITS and text[end:unit[2]].isspace()
 
 
 def _extended(text, words, i, n, before=True, after=True):
     """Is the run ``words[i:i + n]`` of ``text`` part of a longer region name? Only a neighbour joined
     to it by whitespace alone extends it ("West US, Central US, East US" is three regions): a compass
-    word before it, or after it a compass word or a region's number. A region's number is one digit
-    2 to 9 that stands alone: not a time ("Central US 9:30 UTC"), not a count or a duration ("Central
-    US 2 hours ago", "3 services"), and never a longer number ("1420 UTC", "2026-12-02")."""
+    word before it, or after it a compass word or a number that makes it a numbered Azure region
+    ("East US 2"), unless that number is a time ("East US 2:30 UTC"), a duration ("East US 2 hours
+    ago") or a percentage ("East US 2 percent", "2%"). Any other number is not a region's ("Central US
+    3 services", "East US 10", "Central US 1420 UTC")."""
     if before and i > 0:
         prev = words[i - 1]
         if prev[0] in COMPASS and text[prev[3]:words[i][2]].isspace():
@@ -582,10 +611,8 @@ def _extended(text, words, i, n, before=True, after=True):
         if text[words[i + n - 1][3]:nxt[2]].isspace():
             if nxt[0] in COMPASS:
                 return True
-            if _REGION_NUMBER.fullmatch(nxt[0]) and not re.match(r":\d", text[nxt[3]:nxt[3] + 2]):
-                unit = words[i + n + 1] if i + n + 1 < len(words) else None
-                if unit is None or unit[0] not in UNITS or not text[nxt[3]:unit[2]].isspace():
-                    return True
+            if _numbered(words[i:i + n], nxt) and not _quantity(text, words, i + n):
+                return True
     return False
 
 
@@ -593,7 +620,8 @@ def words_match(pattern, item, bounded=False):
     """The words of ``item`` that ``pattern`` names, or None. The pattern is a run of globs, one per
     word ("central us", "jira*"), matched against a run of whole words of one text. ``bounded``
     (Azure) and a pattern naming a compass word ("Central US", "East US"): a run that a neighbouring
-    compass word or a following number extends is a different region, and does not match; a
+    compass word, or a following number into a numbered region, extends is a different region, and
+    does not match; a
     wildcard at the pattern's edge leaves that side unbounded. Any other pattern ("Front Door",
     "HTTP") is a plain whole-word match."""
     globs = pattern.split()

@@ -18,6 +18,7 @@ import glob
 import io
 import json
 import os
+import re
 import shutil
 import ssl
 import sys
@@ -973,8 +974,10 @@ class Filters(Base):
         self.assertEqual(self._azure_says({"keywords": ["*Central US"]}, "Active - Outage in South Central US"), 1)
         self.assertEqual(self._azure_says({"keywords": ["Central US*"]}, "Active - Outage in South Central US"), 0,
                          "the bounded side still is")
-        self.assertEqual(self._azure_says({"keywords": ["*Central US"]}, "Active - Outage in Central US 2"), 0,
+        self.assertEqual(self._azure_says({"keywords": ["*East US"]}, "Active - Outage in East US 2"), 0,
                          "a wildcard on the compass word is still a region keyword: its other side is bounded")
+        self.assertEqual(self._azure_says({"keywords": ["*Central US"]}, "Active - Outage in Central US 2"), 1,
+                         "bounded only by a numbered region: there is no Central US 2")
         self.assertEqual(self._azure_says({"components": ["East US*"]}, "Active - Compute degraded", ["East US 2"]), 1,
                          "a category glob widens as written")
         self.assertEqual(self._azure_says({"keywords": ["East U?"]}, "Active - Compute degraded in East US 2"), 1,
@@ -984,28 +987,59 @@ class Filters(Base):
         self.assertEqual(self._azure_says({"keywords": ["?entral US"]}, "Active - Outage in South Central US"), 1,
                          "and a '?' at the start")
 
-    def test_azure_a_region_number_is_one_digit_standing_alone(self):
-        """Only a single digit 2-9 after a region is part of its name ("East US 2"). A time, a count,
-        a duration, a longer number or a date is not."""
+    def test_azure_a_number_extends_a_region_only_into_a_numbered_one(self):
+        """A number after a region run makes it another region only when the two name one of
+        AZURE_NUMBERED_REGIONS ("East US 2"), and the number is not a time, a duration or a
+        percentage. Any other number leaves the region as written."""
         central, east = {"keywords": ["Central US"]}, {"keywords": ["East US"]}
+        west, aus = {"keywords": ["West US"]}, {"keywords": ["Australia Central"]}
         for filt, title, told in (
-                (central, "Active - Latency in Central US 2 hours ago", 1),
-                (central, "Active - Errors in Central US 1420 UTC onward", 1),
                 (central, "Active - Errors in Central US 3 services affected", 1),
+                (central, "Active - Errors in Central US 3 services", 1),
+                (central, "Active - Latency in Central US 2 hours ago", 1),
+                (east, "Active - Latency in East US 2 hours ago", 1),
+                (central, "Active - Errors in Central US 5 percent of calls", 1),
+                (east, "Active - Errors in East US 10", 1),
+                (central, "Active - Central US services degraded", 1),
+                (east, "Active - Errors in East US 2 percent of calls", 1),
+                (east, "Active - Errors in East US 2% of calls", 1),
+                (east, "Active - Errors in East US 2:30 UTC onward", 1),
+                (east, "Active - Errors in East US 2 pm onward", 1),
+                (west, "Active - Errors in West US 3 UTC onward", 1),
+                (central, "Active - Errors in Central US 1420 UTC onward", 1),
                 (central, "Active - Errors in Central US 9:30 UTC onward", 1),
                 (central, "Active - Central US 2026-12-02 update", 1),
                 (central, "Active - Errors in Central US 1420 onward", 1),
                 (central, "Active - Errors in Central US 1 of 3 clusters", 1),
-                (east, "Active - Compute degraded in East US 2", 0),
-                (east, "Compute degraded in East US 2: investigating", 0),
-                ({"keywords": ["Australia Central"]}, "Active - Outage in Australia Central 2.", 0),
                 (central, "Active - Errors in Central US 02 Dec onward", 1),
                 (central, "Active - Errors in Central US 9 UTC onward", 1),
-                (central, "Active - Errors in Central US 5 percent of calls", 1),
                 (central, "Active - Errors in Central US 5 pm onward", 1),
-                (east, "Active - Compute degraded in East US 2, minutes after a deployment", 0)):
-            with self.subTest(title=title):
+                (east, "East US 2", 0),
+                (east, "East US", 1),
+                (east, "Active - Compute degraded in East US 2", 0),
+                (east, "Active - Outage in EAST US 2", 0),
+                (east, "Compute degraded in East US 2: investigating", 0),
+                (west, "Active - Outage in West US 2", 0),
+                (west, "Active - Outage in West US 3", 0),
+                (aus, "Active - Outage in Australia Central 2.", 0),
+                (east, "Active - Compute degraded in East US 2, minutes after a deployment", 0),
+                (east, "Active - Early access errors in East US 2 EUAP", 0),
+                ({"keywords": ["Compute East US"]}, "Active - Compute East US 2 degraded", 0)):
+            with self.subTest(title=title, keyword=filt["keywords"][0]):
                 self.assertEqual(self._azure_says(filt, title), told)
+
+    def test_azure_a_numbered_region_not_yet_listed_wakes_its_base_region(self):
+        """The list decides: a numbered region Azure opens before the list is updated is read as its
+        base region, a false wake, never a silent miss. Listed, it is a region of its own."""
+        central = {"keywords": ["Central US"]}
+        self.assertEqual(self._azure_says(central, "Active - Outage in Central US 3"), 1)
+        with mock.patch.object(sw, "AZURE_NUMBERED_REGIONS", sw.AZURE_NUMBERED_REGIONS | {"central us 3"}):
+            self.assertEqual(self._azure_says(central, "Active - Outage in Central US 3"), 0)
+            self.assertEqual(self._azure_says(central, "Active - Outage in Central US 3 hours ago"), 1)
+        for name in sw.AZURE_NUMBERED_REGIONS:
+            with self.subTest(region=name):
+                self.assertEqual(name, " ".join(name.lower().split()), "lower case, single spaces")
+                self.assertTrue(name[-1].isdigit())
 
     def test_azure_a_regions_own_nouns_keep_its_number(self):
         """Azure writes "customers in the East US 2 region": the 2 is the region's, not a count."""
@@ -1016,7 +1050,9 @@ class Filters(Base):
                 ("East US", "Active - Errors across East US 2 zones"),
                 ("East US", "Active - East US 2 customers may see errors"),
                 ("East US", "Active - East US 2 users may see errors"),
-                ("East US", "Active - East US 2 subscriptions affected")):
+                ("East US", "Active - East US 2 subscriptions affected"),
+                ("East US", "Active - East US 2 services degraded"),
+                ("East US", "Active - Errors in East US 2 service health")):
             with self.subTest(title=title):
                 self.assertEqual(self._azure_says({"keywords": [keyword]}, title), 0)
         self.assertEqual(self._azure_says({"keywords": ["East US"]}, "Active - Errors in East US region-wide"), 1,
@@ -1954,6 +1990,19 @@ class HostileText(Base):
         self.assertEqual(sw.html_text("&#0;").strip("�"), "", "all zeros is still a reference")
         self.assertEqual(sw.html_text("&#x0000;"), "�", "in hex too: one zero is kept")
         self.assertEqual(sw.html_text("&#x00;&#X0;"), "��")
+
+    def test_zero_padding_never_changes_how_a_reference_reads(self):
+        """However many zeros pad it, a reference reads as it does unpadded. The cases that tell:
+        seven significant digits (one under the long-reference bar) whose first is a hex LETTER, so a
+        zero left in front would make eight; and an upper-case X."""
+        for bare in ("&#65;", "&#x41;", "&#X41;", "&#xA;", "&#xF000000;", "&#XF000000;", "&#xA12345;",
+                     "&#xFFFFFFF;", "&#1000000;", "&#9999999;"):
+            for zeros in (1, 2, 7, 8, 100):
+                padded = re.sub(r"^&#([xX]?)", lambda m: "&#" + m.group(1) + "0" * zeros, bare)
+                with self.subTest(padded=padded):
+                    self.assertEqual(sw.html_text(padded), sw.html_text(bare))
+        self.assertEqual(sw.html_text("&#x0F000000;"), "�", "seven digits: a reference, out of range")
+        self.assertEqual(sw.html_text("&#xF0000000;"), " ", "eight: a long reference")
 
     def test_a_tag_the_cap_splits_leaves_no_attribute_text(self):
         cfg = {"providers": {"azure": {"keywords": ["needle"]}, "datadog": {"keywords": ["needle"]}}}
