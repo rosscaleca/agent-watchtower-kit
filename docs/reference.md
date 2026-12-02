@@ -66,8 +66,10 @@ unverified.
   `gh api --include` prints), 10 pages of 100 per ecosystem a cycle, so a burst inside one second is
   read whole; NVD is read 5 pages of 200 per keyword, in its own publication order. A bigger burst
   resumes next cycle from where it stopped, with the same floor (GitHub at its cursor, NVD at its
-  last publication time, or, for an NVD answer out of that order, half the window at a time), so it
-  delays and never drops. An NVD window older than NVD's 120-day limit is cut, and the cut is a
+  last publication time, or, for an NVD answer out of that order, in parts of the window that halve
+  when cut and double when read whole, so it catches up under steady inflow), so it delays and never
+  drops. A failed GitHub read keeps its cursor unless GitHub refused that cursor (a 4xx other than a
+  rate limit). An NVD window older than NVD's 120-day limit is cut, and the cut is a
   `degraded sub=nvd` line. Advisory text is attacker-influenced: it reaches a line flattened,
   stripped of controls and capped, and ids are format-checked. Nothing fetched reaches a command
   line except a checked CVE id or GitHub cursor, urlencoded inside gh's one path argument. The

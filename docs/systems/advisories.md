@@ -118,9 +118,13 @@ type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high expl
   `degraded_recovered`. After 3 failing cycles it becomes `error: sub-fetch <sub> failing
   repeatedly`. A whole cycle that keeps failing is `error: advisories polling failing repeatedly`.
   Some NVD reads that answered are holes too (`sub=nvd`): a window older than NVD's 120-day limit
-  (what is cut is never read); a read cut short and not in publication order (it is then read in
-  halves, and still progresses); and more than 1,000 CVEs for one keyword published in one second
-  (the rest of that second is not read).
+  (what is cut is never read); a read cut short and not in publication order (the window is then
+  read in parts: a part that is cut halves, a part read whole is followed by one twice as wide, so
+  the read catches up even while new CVEs keep arriving); and more than 1,000 CVEs for one keyword
+  published in one second (the rest of that second is not read). A GitHub read that fails keeps
+  its place; only a cursor GitHub refuses (a 4xx other than a rate limit) is dropped, and the read
+  starts again from its start, by time. A full GitHub page in one second with no next page named
+  is a hole, and the read holds there.
 - `error: advisories: nothing in the block can be matched — <why>`: the block names vendors,
   ecosystems or keywords, and none is valid. Once per daemon start.
 
@@ -177,9 +181,10 @@ type=advisory src=nvd id=CVE-2026-43001 keyword="php" via=cpe severity=high expl
   (`epss_min`) could still lift is neither announced nor dropped while that feed is down. Its
   window keeps its place, and the match is judged, once, when the feed answers, however long the
   outage, within NVD's 120-day limit (a held NVD match that outlives it is cut, and the cut is a
-  `degraded sub=nvd` line). The window re-reads from that match every cycle, so if more than 1,000
-  items follow it, the rest are delayed until the feed answers, never dropped. A match that passes
-  the bar anyway goes out at once, with `exploited=?` or GitHub's own score (else `epss=?`).
+  `degraded sub=nvd` line). The window re-reads from that match every cycle: GitHub from the page
+  it is on, NVD within the part of the window it is in. So if more than 1,000 items follow it, the
+  rest are delayed until the feed answers, never dropped. A match that passes the bar anyway goes
+  out at once, with `exploited=?` or GitHub's own score (else `epss=?`).
 - **After downtime:** KEV catches up fully. GitHub and NVD resume where their windows stopped, at
   up to 1,000 advisories per ecosystem, or CVEs per keyword, per hour. GitHub resumes at its own
   cursor, so even a bulk re-touch of thousands of advisories in one second is read whole. An NVD
