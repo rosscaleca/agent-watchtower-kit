@@ -157,6 +157,35 @@ def graph_pages(tok, url, limit=20000):
     return out, status, note
 
 
+MIN_SLICE = timedelta(minutes=1)
+
+
+def graph_window(tok, make_url, frm, to, depth=0, max_depth=10):
+    """Read [frm, to] with make_url(f, t). If a read hits graph_pages' cap, split the window in
+    half and read each half, down to MIN_SLICE (1 minute). A flood of noise then cannot push real
+    events past the cap, and a held watermark cannot leave the run stuck on an ever-larger window.
+    Returns (rows deduped by id, status, note); the note keeps "stopped at" only when even a
+    1-minute slice overflowed, which the caller treats as truncated."""
+    data, st, note = graph_pages(tok, make_url(iso(frm), iso(to)).replace(" ", "%20"))
+    if st != 200 or "stopped at" not in note or depth >= max_depth or to - frm <= MIN_SLICE:
+        return data, st, note
+    mid = frm + (to - frm) / 2
+    a, st_a, note_a = graph_window(tok, make_url, frm, mid, depth + 1, max_depth)
+    if st_a != 200:
+        return a, st_a, note_a
+    b, st_b, note_b = graph_window(tok, make_url, mid, to, depth + 1, max_depth)
+    if st_b != 200:
+        return a + b, st_b, note_b
+    rows, ids = [], set()
+    for r in a + b:
+        rid = r.get("id")
+        if rid is None or rid not in ids:
+            rows.append(r)
+            ids.add(rid)
+    left = [n[n.index("stopped at"):] for n in (note_a, note_b) if "stopped at" in n]
+    return rows, 200, (f"split into slices; {left[0]}" if left else "split into slices to stay under the cap")
+
+
 def ual_subscriptions(cred, mtok):
     st, body, _ = call("GET", f"{MANAGE}/{cred['tenant_id']}/activity/feed/subscriptions/list", mtok)
     if st != 200:
@@ -248,24 +277,37 @@ def run(cred, frm, to):
             read_ok += 1
 
     gtok = token(cred, "https://graph.microsoft.com/.default")
-    f, t = iso(frm), iso(to)
-    window = f"createdDateTime ge {f} and createdDateTime le {t}"
-    sources = [(name, f"{BETA}/auditLogs/signIns?$filter={window} and signInEventTypes/any(x: x eq '{kind}')&$top=999", True)
-               for name, kind in SIGNIN_TYPES.items()]
-    sources += [
-            ("graph:directory", f"{GRAPH}/auditLogs/directoryAudits?$filter=activityDateTime ge {f} and activityDateTime le {t}&$top=999", False),
-            ("graph:risky", f"{GRAPH}/identityProtection/riskyUsers?$filter=riskState eq 'atRisk'&$top=500", True)]
-    for name, url, licensed_only in sources:
-        data, st, note = graph_pages(gtok, url.replace(" ", "%20"))
+
+    def signins_url(kind):
+        return lambda f, t: (f"{BETA}/auditLogs/signIns?$filter=createdDateTime ge {f} and createdDateTime le {t}"
+                             f" and signInEventTypes/any(x: x eq '{kind}')&$top=999")
+
+    def signins_v1_url(f, t):
+        return f"{GRAPH}/auditLogs/signIns?$filter=createdDateTime ge {f} and createdDateTime le {t}&$top=999"
+
+    def directory_url(f, t):
+        return f"{GRAPH}/auditLogs/directoryAudits?$filter=activityDateTime ge {f} and activityDateTime le {t}&$top=999"
+
+    # (name, url builder taking the window, or None for a point-in-time read; licensed_only)
+    sources = [(name, signins_url(kind), True) for name, kind in SIGNIN_TYPES.items()]
+    sources += [("graph:directory", directory_url, False), ("graph:risky", None, True)]
+    for name, make_url, licensed_only in sources:
+        if make_url is None:
+            data, st, note = graph_pages(gtok, f"{GRAPH}/identityProtection/riskyUsers?$filter=riskState eq 'atRisk'&$top=500"
+                                         .replace(" ", "%20"))
+        else:
+            data, st, note = graph_window(gtok, make_url, frm, to)
         if st != 200 and name == "graph:signins":
             # beta trouble must not blind the core signal: fall back to v1 (fewer fields)
-            data, st, note2 = graph_pages(gtok, f"{GRAPH}/auditLogs/signIns?$filter={window}&$top=999".replace(" ", "%20"))
+            data, st, note2 = graph_window(gtok, signins_v1_url, frm, to)
             note = f"v1 fallback (beta: {note}) {note2}".strip()
         if st == 200 and "stopped at" in (note or ""):
-            # A capped read must never pass as complete: rows past the cap would be lost when the
-            # watermark moves, and a flood of noise could push real events behind it. Keep what
-            # was read, fail the run loudly, and hold the watermark so the window is re-read.
-            save(name, data, "partial", f"TRUNCATED, watermark held: {note}. Raise the limit or shorten the window.")
+            # Even 1-minute slices overflowed the cap. Never pass that as complete: rows past the
+            # cap would be lost when the watermark moves. Keep what was read (the summarizer still
+            # analyzes it and flags the source truncated), fail the run, and hold the watermark.
+            # This fails closed for the optional sources too: non-interactive sign-ins carry the
+            # token-replay evidence, which must not be dropped silently.
+            save(name, data, "partial", f"TRUNCATED, watermark held: {note}")
             unexpected.append(name)
         elif st == 200:
             save(name, data, "ok", note)

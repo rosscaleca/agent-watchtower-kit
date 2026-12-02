@@ -207,7 +207,9 @@ def main():
     src = meta["sources"]
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    ok_src = lambda name: src.get(name, {}).get("status") == "ok"
+    # "partial" = the poll hit its read cap even in 1-minute slices. Its rows are still analyzed
+    # (a flood must not hide what was read), and the source is listed in truncated_sources.
+    ok_src = lambda name: src.get(name, {}).get("status") in ("ok", "partial")
 
     def data(name):
         if not ok_src(name):
@@ -280,7 +282,10 @@ def main():
 
     out = {"run_dir": run, "window_from": meta["window_from"], "window_to": meta["window_to"],
            "poll_status": meta.get("status"), "sources": {k: v["status"] for k, v in src.items()},
-           "signin_source": "graph" if graph_signins else "unified-audit", "baseline_bootstrap": bootstrap}
+           "signin_source": "graph" if graph_signins else "unified-audit", "baseline_bootstrap": bootstrap,
+           # Sources the poll could read only in part: treat as High until explained (a flood
+           # large enough to overflow 1-minute slices is itself an attack signal).
+           "truncated_sources": sorted(k for k, v in src.items() if v.get("status") == "partial")}
 
     inter = [s for s in signins if s["kind"] == "interactiveUser"]
     ni = [s for s in signins if s["kind"] == "nonInteractiveUser"]

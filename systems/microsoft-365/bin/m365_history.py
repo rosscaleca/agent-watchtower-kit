@@ -280,11 +280,19 @@ def cmd_stats(months=6, kind="interactive"):
     return 0
 
 
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
 def _csv_safe(v):
     """Neutralise spreadsheet formulas. Usernames, user agents and app names in sign-in logs
-    can be set by an attacker, and a cell starting with = + - @ (or a tab or CR) runs as a
-    formula when the export is opened in Excel or Sheets."""
-    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+    can be set by an attacker, and a cell whose first non-blank character is = + - @ (or a tab,
+    CR or LF) runs as a formula when the export is opened in Excel or Sheets. The same check runs
+    on every ';' or ',' segment, because a spreadsheet using another separator than the file's
+    would split the cell there. The writer also quotes every field (QUOTE_ALL)."""
+    if not isinstance(v, str):
+        return v
+    segments = [v] + [p for sep in (";", ",") for p in v.split(sep)[1:]]
+    if any(s.lstrip(" ")[:1] in _FORMULA_START for s in segments if s.lstrip(" ")):
         return "'" + v
     return v
 
@@ -300,7 +308,7 @@ def cmd_export_csv(out, d_from=None, d_to=None, kind="all"):
     if d_to:
         q, args = q + " AND createdDateTime < ?", args + [d_to]
     with open(out, "w", newline="") as f:
-        w = csv.writer(f)
+        w = csv.writer(f, quoting=csv.QUOTE_ALL)
         w.writerow(COLS + EXTRA)
         n = 0
         for r in con.execute(q + " ORDER BY createdDateTime", args):

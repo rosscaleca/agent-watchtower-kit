@@ -160,6 +160,7 @@ the session reads the underlying records and only then decides. When in doubt, i
 | Any sign-in attempt on, or directory change aimed at, a break-glass account | **Critical** |
 | A completed self-service password reset or MFA-method change from a network that isn't the user's | **Critical** |
 | A self-service password reset *started* for a user from a network that isn't theirs | **Needs attention**: heads-up mailed the same hour |
+| A source the poll could read only in part (`truncated_sources`): even 1-minute slices overflowed the read cap. A flood that size is itself an attack signal. | **High**: alert within the hour |
 | Mailbox read or delete from a new network on its own; a new app reading a mailbox; bulk delete (≥100 items in a run); send volume (≥50 in a run); new delegate | **Needs attention** |
 | Successful legacy-protocol sign-in (SMTP AUTH, IMAP, POP) | **Needs attention**; Critical if the network is also new |
 | A new app signing in; app sign-in failures | **Needs attention** |
@@ -242,6 +243,14 @@ Typical first-week findings, in any small tenant:
 - **Group members:** `$select` on the polymorphic `members` list blanks device fields. Read it
   without `$select`.
 - **Secure Score:** read one page (`$top=1`). Paging walks 90 days of history.
+- **Read caps fail closed.** A Graph read that reaches the per-read cap (20,000 rows) is split
+  into halves, down to 1-minute slices, so a flood can't push real events past the cap. If a
+  slice still overflows:
+  - the rows read are still analyzed;
+  - the source is reported as truncated;
+  - the run fails and the watermark is held.
+- **CSV exports quote every field** and neutralise any cell that would run as a formula,
+  because usernames and user agents in sign-in logs are attacker-controlled.
 - **Retention:** Graph keeps sign-ins for 30 days (P1). Keep a permanent local history (for
   example SQLite) if you want to compare against longer patterns or answer "has this ever
   happened before?"
