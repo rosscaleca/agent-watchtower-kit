@@ -153,6 +153,7 @@ class Hub(object):
         self.next_always = False        # name a next page even when there is none, even after an empty one
         self.bad_cursor = None          # name this, not a cursor, as the next page's
         self.next_never = False         # never name a next page (a Link header that did not come through)
+        self.next_if_more = False       # name one only when there is more (so not after an exactly full last page)
         self.refuse = None              # cursor -> the exception a request carrying it raises, or None
 
     def close(self):
@@ -256,7 +257,7 @@ class Hub(object):
         elif self.next_always:
             nxt = self.cursor(page[-1], by) if page else (query.get("after") or self.cursor(
                 {by: "2099-01-01T00:00:00Z", "ghsa_id": "GHSA-zzzz-zzzz-zzzz"}, by))
-        elif self.short_pages:
+        elif self.short_pages or self.next_if_more:
             nxt = self.cursor(page[-1], by) if len(hits) > size else None
         else:
             nxt = self.cursor(page[-1], by) if page and len(page) == size else None
@@ -843,6 +844,25 @@ class GhsaParsing(Base):
                          "held at that second, loudly; nothing after it is passed over")
         self.assertNotIn("GHSA-cr99-aaaa-0099", ids(told))
 
+    def test_an_exactly_full_last_page_inside_one_second_is_the_end_not_a_hole(self):
+        # GitHub names a next page only when there is more, so an exactly full last page has none;
+        # inside the read's own second that would read as a broken Link header. Asked one smaller,
+        # the page leaves one over.
+        self.hub.next_if_more = True
+        burst = [advisory("GHSA-ef%02d-aaaa-00%02d" % (i, i), None, "composer", "laravel/framework",
+                          "2026-09-29T12:50:00Z") for i in range(2)]
+        self.hub.ghsa += burst
+        self.states["acme"]["ghsa"]["composer"] = {"from": "2026-09-29T12:00:00Z", "resume": "2026-09-29T12:50:00Z"}
+        self.hub.calls = []
+        with mock.patch.object(aw, "GHSA_PER_PAGE", 2):
+            out = self.cycle({"acme": ACME})["acme"]                               # 13:00
+        self.assertEqual([i for i in ids(out) if i.startswith("GHSA-ef")], [a["ghsa_id"] for a in burst])
+        self.assertFalse(any(l.startswith("type=degraded") for l in out), out)
+        self.assertEqual(self.saved("acme")["ghsa"]["composer"], {"from": "2026-09-29T12:00:00Z"}, "complete")
+        composer = [p for k, p, _ in self.hub.calls if k == "gh" and "ecosystem=composer" in p]
+        self.assertEqual([urllib.parse.parse_qs(urllib.parse.urlsplit(p).query)["per_page"][0] for p in composer],
+                         ["2", "1", "2"], "the page, the page one smaller (which names a next one), the rest")
+
     def test_a_held_match_keeps_githubs_walk_at_its_own_page(self):
         # Were a hold to reset the slice to the read's start and drop the cursor, a walk longer than
         # one cycle would go back to its start every cycle KEV stayed down.
@@ -1174,6 +1194,47 @@ class NvdPagingAndWindows(Base):
         self.assertEqual(self.saved("zlib-strict")["nvd"]["zlib"],
                          {"from": "2026-09-29T13:00:00Z", "resume": "2026-09-29T13:20:00Z",
                           "until": "2026-09-29T13:30:00Z"})
+
+    def outage_in_parts(self, strict, until=None):
+        """KEV down; newest first, 4 a cycle; seven HIGH zlib CVEs from 13:05 to 13:45 and a LOW one at
+        13:48 that waits on KEV. The slice starts at 13:00, ``until`` given. ``(the slice after the
+        first cycle, the HIGH ones, what is told over seven cycles)``."""
+        self.cycle({"zlib-strict": strict})                                     # 13:00: seeds
+        high = ["CVE-2026-4450%d" % i for i in range(7)]
+        for cid, minute in zip(high, (5, 10, 15, 20, 25, 40, 45)):
+            self.hub.nvd.append(nvd_cve(cid, nvd_at(T0 + timedelta(hours=1, minutes=minute)), "zlib bug."))
+        self.hub.nvd.append(nvd_cve("CVE-2026-44510", nvd_at(T0 + timedelta(hours=1, minutes=48)), "zlib bug.",
+                                    severity="LOW"))
+        if until is not None:
+            self.states["zlib-strict"]["nvd"]["zlib"] = {"from": "2026-09-29T13:00:00Z", "until": until}
+        self.hub.nvd_newest_first = True
+        self.hub.fail["kev"] = self.http_error(aw.KEV_URL, 503, "Service Unavailable")
+        told = []
+        with mock.patch.object(aw, "NVD_PER_PAGE", 2), mock.patch.object(aw, "NVD_MAX_PAGES", 2):
+            told += self.cycle({"zlib-strict": strict})["zlib-strict"]          # 14:00: cut, and a match waits
+            first = self.saved("zlib-strict")["nvd"]["zlib"]
+            for _ in range(6):
+                told += self.cycle({"zlib-strict": strict})["zlib-strict"]
+        return first, high, told
+
+    def test_a_hold_in_the_cycle_that_halves_the_window_keeps_the_half(self):
+        # Without the planned `until`, a hold in the same cycle as the cut would drop the half it had
+        # just planned: the next read would be the whole window again, cut again and held again, and
+        # nothing older told while KEV was down.
+        first, high, told = self.outage_in_parts({"keywords": ["zlib"], "min_severity": "high"})
+        self.assertEqual(first, {"from": "2026-09-29T13:00:00Z", "until": "2026-09-29T13:30:00Z"},
+                         "the halving's midpoint, kept by the hold")
+        self.assertEqual(sorted(i for i in ids(told) if i in high), high, "all told while KEV is down")
+        self.assertNotIn("CVE-2026-44510", ids(told), "the LOW match still waits")
+
+    def test_a_hold_in_a_part_that_is_cut_keeps_the_narrower_half(self):
+        # The part being read ends at 13:50 and is cut: the hold keeps the half it plans (to 13:25),
+        # the narrowest end past the match, not the part's own end, which would be read and cut again.
+        first, high, told = self.outage_in_parts({"keywords": ["zlib"], "min_severity": "high"},
+                                                 until="2026-09-29T13:50:00Z")
+        self.assertEqual(first, {"from": "2026-09-29T13:00:00Z", "until": "2026-09-29T13:25:00Z"})
+        self.assertEqual(sorted(i for i in ids(told) if i in high), high, "all told while KEV is down")
+        self.assertNotIn("CVE-2026-44510", ids(told))
 
     def test_a_full_read_inside_one_second_steps_past_it_and_says_so(self):
         # In publication order, but more than a read's worth published in the window's first
@@ -1541,6 +1602,18 @@ class GithubsCursor(unittest.TestCase):
             with self.subTest(params=params):
                 self.assertIsNone(aw.next_cursor(aw._split_included(included(url + params))[0]))
 
+    def test_rel_is_a_links_first_rel_and_never_text_inside_quotes(self):
+        url = "<https://api.github.com/advisories?per_page=2&after=%s>" % urllib.parse.quote(CURSOR, safe="")
+        for params in ('; title="x; rel=next"', '; title="a, <b>; rel=next"', '; rel="prev"; rel="next"',
+                       '; title="say \\"rel=next\\""'):
+            with self.subTest(params=params):
+                self.assertIsNone(aw.next_cursor(aw._split_included(included(url + params))[0]))
+        for params in ('; title="x; rel=prev"; rel="next"', '; title="a, <b>"; rel=next', '; rel=next; rel=prev'):
+            with self.subTest(params=params):
+                self.assertEqual(aw.next_cursor(aw._split_included(included(url + params))[0]), CURSOR)
+        two = '<https://api.github.com/advisories?before=x>; title="<y>, z"; rel="prev", ' + url + '; rel="next"'
+        self.assertEqual(aw.next_cursor(aw._split_included(included(two))[0]), CURSOR, "the second link")
+
     def test_a_cursor_is_exact_not_even_a_trailing_newline(self):
         # `$` would match before a final newline.
         self.assertTrue(aw.GH_CURSOR.match(CURSOR))
@@ -1552,6 +1625,7 @@ class GithubsCursor(unittest.TestCase):
 
     def test_a_failure_carries_the_status_gh_reported(self):
         for stderr, status in (("gh: Validation Failed (HTTP 422)\n", 422),
+                               ("gh: upstream answered HTTP 404 (HTTP 503)\n", 503),
                                ("gh: API rate limit exceeded for user. (HTTP 403)\n", 403),
                                ("HTTP 502: Bad Gateway (https://api.github.com/advisories?per_page=100)\n", 502),
                                ("error connecting to api.github.com\n", None)):
@@ -1564,6 +1638,17 @@ class GithubsCursor(unittest.TestCase):
                     _real_gh_api("/advisories?after=" + CURSOR, paged=True)
             self.assertEqual(caught.exception.status, status, stderr)
             self.assertTrue(str(caught.exception).startswith("gh api /advisories failed: "))
+
+    def test_the_status_is_the_one_gh_reports_not_one_the_message_quotes(self):
+        # Taking the first `HTTP nnn`, a 503 whose message quoted "HTTP 404" would read as a refusal.
+        for stderr, status in (("gh: upstream answered HTTP 404 (HTTP 503)\n", 503),
+                               ("gh: the origin said (HTTP 404), retry later (HTTP 503)\n", 503),
+                               ("gh: Not Found (HTTP 404)\n", 404),
+                               ("gh: Validation Failed (HTTP 422)\nafter: HTTP 404 is not a cursor\n", 422),
+                               ("HTTP 503: Service Unavailable; the origin said HTTP 404\n", 503),
+                               ("a proxy said: HTTP 404\nHTTP 502: Bad Gateway (https://api.github.com/x)\n", 502),
+                               ("", None), (None, None)):
+            self.assertEqual(aw.gh_status(stderr), status, stderr)
 
     def test_only_a_refusal_says_anything_about_the_cursor(self):
         for status, refused in ((400, True), (404, True), (410, True), (422, True), (401, False), (403, False),

@@ -164,6 +164,8 @@ NVD_PER_PAGE = 200
 #: the same floor. A cut read that is not in that order is a hole, and its window is read in parts
 #: instead (`until` in the slice: the end of the part being read): a cut part halves, and a part read
 #: whole is followed by one twice as wide, so the read catches up even while new CVEs keep arriving.
+#: Parts sustain roughly a quarter to a half of a read's NVD_PER_PAGE * NVD_MAX_PAGES a cycle (a
+#: doubled part is often cut and read again): some 250 to 500 CVEs per keyword an hour.
 NVD_MAX_PAGES = 5
 #: NVD refuses a publication window longer than 120 days.
 NVD_MAX_RANGE = timedelta(days=119)
@@ -548,21 +550,57 @@ def gh_api(path, paged=False):
     ``Link`` header names (None when there is none). gh prints the headers with ``--include`` and
     they are read here, in-process.
 
-    A failure raises a RuntimeError whose ``status`` is the HTTP status gh reported (``HTTP 422``
-    in its message), or None (a timeout raises TimeoutExpired, which has none)."""
+    A failure raises a RuntimeError whose ``status`` is the HTTP status gh reported
+    (:func:`gh_status`), or None (a timeout raises TimeoutExpired, which has none)."""
     if not GH:
         raise RuntimeError("gh not found on PATH")
     argv = [GH, "api"] + (["--include"] if paged else []) + ["-H", "Accept: application/vnd.github+json", path]
     r = subprocess.run(argv, capture_output=True, text=True, timeout=GH_TIMEOUT_SECS)
     if r.returncode != 0:
         err = RuntimeError("gh api %s failed: %s" % (path.split("?")[0], text(r.stderr, 160)))
-        m = re.search(r"\bHTTP (\d{3})\b", r.stderr or "")
-        err.status = int(m.group(1)) if m else None
+        err.status = gh_status(r.stderr)
         raise err
     if not paged:
         return json.loads(r.stdout)
     head, body = _split_included(r.stdout)
     return json.loads(body), next_cursor(head)
+
+
+def gh_status(stderr):
+    """The HTTP status in gh's error output. gh appends it to the message (``Not Found (HTTP 404)``),
+    so the last ``(HTTP nnn)`` is it, whatever the message quotes; failing that, the status a line
+    starts with (``HTTP 502: Bad Gateway (…)``); else None."""
+    s = stderr or ""
+    tail = re.findall(r"\(HTTP (\d{3})\)", s)
+    if tail:
+        return int(tail[-1])
+    head = re.search(r"^HTTP (\d{3})\b", s, re.MULTILINE)
+    return int(head.group(1)) if head else None
+
+
+#: One parameter of a Link header's link-value (RFC 8288): `; name`, `; name=token` or
+#: `; name="quoted string"`. A quoted value is read whole, so what it quotes is never a parameter.
+_LINK_PARAM = re.compile(r'\s*;\s*([!#$%&\'*+.^_`|~0-9A-Za-z-]+)\s*(?:=\s*(?:"((?:[^"\\]|\\.)*)"|([^;,\s]*)))?')
+
+
+def _links(value):
+    """``(url, rel)`` for each link-value of a Link header. ``rel`` is the first ``rel`` parameter's
+    value, as RFC 8288 counts it (a later ``rel`` is ignored), or None."""
+    i = 0
+    while True:
+        i = value.find("<", i)
+        j = value.find(">", i + 1) if i >= 0 else -1
+        if i < 0 or j < 0:
+            return
+        url, i, rel = value[i + 1:j], j + 1, None
+        while True:
+            m = _LINK_PARAM.match(value, i)
+            if m is None:
+                break
+            i = m.end()
+            if rel is None and m.group(1).lower() == "rel":
+                rel = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+        yield url, rel
 
 
 def _split_included(out):
@@ -577,15 +615,15 @@ def _split_included(out):
 def next_cursor(head):
     """The ``after=`` cursor of the ``rel="next"`` link in a header block, or None when there is no
     next page. ``rel`` may be any of a link's parameters and may list several relations
-    (``rel="next last"``). A next page whose cursor is missing or is not one (:data:`GH_CURSOR`)
-    raises: the read cannot go on, and that is a hole, not the end."""
+    (``rel="next last"``); only a link's first ``rel`` counts, and nothing inside a quoted value is
+    a parameter (:func:`_links`). A next page whose cursor is missing or is not one
+    (:data:`GH_CURSOR`) raises: the read cannot go on, and that is a hole, not the end."""
     for line in head.splitlines()[1:]:
         name, _, value = line.partition(":")
         if name.strip().lower() != "link":
             continue
-        for url, params in re.findall(r"<([^>]*)>([^<]*)", value):
-            rels = " ".join(re.findall(r';\s*rel\s*=\s*"?([^";,]*)"?', params, re.IGNORECASE))
-            if "next" not in rels.lower().split():
+        for url, rel in _links(value):
+            if "next" not in (rel or "").lower().split():
                 continue
             for pair in urllib.parse.urlsplit(url).query.split("&"):
                 key, _, raw = pair.partition("=")
@@ -597,10 +635,10 @@ def next_cursor(head):
     return None
 
 
-def ghsa_path(eco, since, after=None):
+def ghsa_path(eco, since, after=None, per_page=None):
     return "/advisories?" + urllib.parse.urlencode([
         ("type", "reviewed"), ("ecosystem", eco), ("updated", ">=" + since),
-        ("sort", "updated"), ("direction", "asc"), ("per_page", GHSA_PER_PAGE)]
+        ("sort", "updated"), ("direction", "asc"), ("per_page", per_page or GHSA_PER_PAGE)]
         + ([("after", after)] if after else []))
 
 
@@ -622,7 +660,8 @@ def epss_url(cves):
 
 
 #: 4xx statuses that are about the caller, not the request: credentials (401), rate limits (403 and
-#: 429; GitHub sends its rate limit as 403) and a timeout (408). Any other 4xx refuses the request.
+#: 429; GitHub sends its rate limit as 403, and a 403 that is a permission refusal is about the caller
+#: too) and a timeout (408). Any other 4xx refuses the request, and with it the cursor it carried.
 NOT_A_REFUSAL = (401, 403, 408, 429)
 
 
@@ -734,12 +773,21 @@ class Feeds(object):
                 # page it names a next page for is followed. An empty one ends the read, whatever.
                 if not page or (nxt is None and len(page) < GHSA_PER_PAGE):
                     return GhsaRead(items, True, page_of=page_of)
+                if nxt is None and GHSA_PER_PAGE > 1:
+                    # A full page and no next page named: either it is exactly the read's last page,
+                    # or the Link header did not come through. Asked again one advisory smaller, the
+                    # same page leaves one over, so a header that works names a next page: then the
+                    # read goes on by that cursor (and ends on the short page after it).
+                    probe, nxt = gh_api(ghsa_path(eco, since, cursor, GHSA_PER_PAGE - 1), paged=True)
+                    self._after()
+                    if not isinstance(probe, list):
+                        raise ValueError("the advisories answer is not a list")
                 if nxt is None:
-                    # A full page and no next page named: the end, or a Link header that did not
-                    # read. Not taken as the end: the next cycle reads on, by time, from the second
-                    # of the last advisory read (so nothing after it can be missed).
-                    # Inside one second there is no later time to read on from: that is a hole, and
-                    # the slice holds, rather than step past what may be more of that second.
+                    # Still no next page: the header is not coming through. Not taken as the end: the
+                    # next cycle reads on, by time, from the second of the last advisory read (so
+                    # nothing after it can be missed). Inside one second there is no later time to
+                    # read on from: that is a hole, and the slice holds, rather than step past what
+                    # may be more of that second.
                     last = _seen.parse_ts(page[-1].get("updated_at") if isinstance(page[-1], dict) else None)
                     if last is None:
                         raise ValueError("a full page with no next page and no updated_at")
