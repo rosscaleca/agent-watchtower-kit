@@ -121,6 +121,14 @@ def nvd_cve(cid, published, description, severity="HIGH", cpes=()):
     return cve
 
 
+def gh_failure(status, message="Bad Gateway"):
+    """A failed ``gh api`` as gh_api raises it: the path without its query, gh's own words, and the
+    HTTP status gh reported (None: it reported none)."""
+    err = RuntimeError("gh api /advisories failed: gh: %s%s" % (message, "" if status is None else " (HTTP %d)" % status))
+    err.status = status
+    return err
+
+
 def epss_row(cve, score):
     return {"cve": cve, "epss": "%.9f" % score, "percentile": "0.900000000", "date": "2026-09-29"}
 
@@ -144,6 +152,8 @@ class Hub(object):
         self.short_pages = False        # fill pages one short of per_page, naming a next page while there is more
         self.next_always = False        # name a next page even when there is none, even after an empty one
         self.bad_cursor = None          # name this, not a cursor, as the next page's
+        self.next_never = False         # never name a next page (a Link header that did not come through)
+        self.refuse = None              # cursor -> the exception a request carrying it raises, or None
 
     def close(self):
         for err in self.refusals:
@@ -227,17 +237,23 @@ class Hub(object):
                        and _seen.parse_ts(a["updated_at"]) >= floor), key=key, reverse=desc)
         if "after" in query:
             self._maybe_fail("cursor")
+            if self.refuse is not None:
+                err = self.refuse(query["after"])
+                if err is not None:
+                    raise err
             try:
                 stamp, gid = json.loads(base64.b64decode(query["after"]).decode()[len("cursor:v2:"):])
             except ValueError:
-                raise RuntimeError("gh api /advisories failed: HTTP 422")
+                raise gh_failure(422, "Validation Failed")
             mark = (_seen.parse_ts(stamp), gid)
             hits = [a for a in hits if (key(a) < mark if desc else key(a) > mark)]
         size = int(query["per_page"]) - (1 if self.short_pages else 0)
         page = copy.deepcopy(hits[:size])
         if not paged:
             return page
-        if self.next_always:
+        if self.next_never:
+            nxt = None
+        elif self.next_always:
             nxt = self.cursor(page[-1], by) if page else (query.get("after") or self.cursor(
                 {by: "2099-01-01T00:00:00Z", "ghsa_id": "GHSA-zzzz-zzzz-zzzz"}, by))
         elif self.short_pages:
@@ -745,13 +761,13 @@ class GhsaParsing(Base):
     def test_a_cursor_github_refuses_is_dropped_and_the_read_starts_again_by_time(self):
         with mock.patch.object(aw, "GHSA_PER_PAGE", 2), mock.patch.object(aw, "GHSA_MAX_PAGES", 1):
             told = self.cycle({"acme": ACME})["acme"]                              # 13:00: a cursor
-            self.hub.fail["cursor"] = RuntimeError("gh api /advisories failed: HTTP 422")
+            self.hub.refuse = lambda after: gh_failure(422, "Validation Failed")
             out = self.cycle({"acme": ACME})["acme"]                               # 14:00: refused
             self.assertTrue(any(l.startswith("type=degraded sub=ghsa detail=composer: ") for l in out), out)
             self.assertEqual(self.saved("acme")["ghsa"]["composer"],
                              {"from": "2026-09-29T12:00:00Z", "resume": "2026-09-29T12:00:00Z"},
                              "the cursor is dropped, not kept to be refused every cycle")
-            del self.hub.fail["cursor"]
+            self.hub.refuse = None
             told += out
             for _ in range(8):
                 told += self.cycle({"acme": ACME})["acme"]
@@ -759,6 +775,119 @@ class GhsaParsing(Base):
         self.assertEqual(sorted(ghsa), ["GHSA-jk06-aaaa-0006", "GHSA-lv01-aaaa-0001",
                                         "GHSA-sf02-aaaa-0002", "GHSA-sp05-aaaa-0005"])
         self.assertEqual(len(ghsa), len(set(ghsa)), "each told once")
+
+    def test_a_failure_that_is_not_a_refusal_keeps_the_walk(self):
+        # Were any failure to drop the cursor, a 502, a timeout or a rate limit would start a long
+        # walk again from its start. Only a refusal of the cursor does.
+        with mock.patch.object(aw, "GHSA_PER_PAGE", 2), mock.patch.object(aw, "GHSA_MAX_PAGES", 1):
+            told = self.cycle({"acme": ACME})["acme"]                              # 13:00: a cursor
+            walk = self.saved("acme")["ghsa"]["composer"]
+            self.assertIn("after", walk)
+            for failure in (gh_failure(502), gh_failure(403, "API rate limit exceeded"), gh_failure(429),
+                            gh_failure(None, "connection reset"), aw.subprocess.TimeoutExpired(["gh"], 45)):
+                with self.subTest(failure=aw.describe(failure)):
+                    self.hub.refuse = lambda after, failure=failure: failure
+                    out = self.cycle({"acme": ACME})["acme"]
+                    self.assertTrue(any(l.startswith("type=degraded sub=ghsa ") for l in out)
+                                    or any("ghsa composer not fetched" in n for n in self.notes))
+                    self.assertEqual(self.saved("acme")["ghsa"]["composer"], walk, "the walk is kept")
+            self.hub.refuse = None
+            for _ in range(8):
+                told += self.cycle({"acme": ACME})["acme"]
+        ghsa = ids([l for l in told if " src=ghsa " in l])
+        self.assertEqual(sorted(ghsa), ["GHSA-jk06-aaaa-0006", "GHSA-lv01-aaaa-0001",
+                                        "GHSA-sf02-aaaa-0002", "GHSA-sp05-aaaa-0005"])
+        self.assertEqual(len(ghsa), len(set(ghsa)), "each told once")
+
+    def test_a_refusal_of_a_later_pages_cursor_keeps_the_stored_one(self):
+        # Only the request that carried the stored cursor can say the stored cursor is refused.
+        with mock.patch.object(aw, "GHSA_PER_PAGE", 2), mock.patch.object(aw, "GHSA_MAX_PAGES", 2):
+            self.crowd(6)
+            self.cycle({"acme": ACME})                                             # 13:00: a cursor
+            walk = self.saved("acme")["ghsa"]["composer"]
+            self.hub.refuse = lambda after: None if after == walk["after"] else gh_failure(422, "Validation Failed")
+            out = self.cycle({"acme": ACME})["acme"]                               # page 2 refused
+            self.assertTrue(any(l.startswith("type=degraded sub=ghsa detail=composer: ") for l in out), out)
+            self.assertEqual(self.saved("acme")["ghsa"]["composer"], walk)
+
+    def test_a_full_page_without_a_next_link_is_not_the_end(self):
+        # A Link header that did not come through, under a full page, is not the end of the read:
+        # the next cycle reads on, by time, from the last advisory's second.
+        self.hub.next_never = True
+        late = advisory("GHSA-lt01-aaaa-0001", None, "composer", "laravel/framework", "2026-09-29T12:55:00Z")
+        self.hub.ghsa.append(late)
+        told = []
+        with mock.patch.object(aw, "GHSA_PER_PAGE", 2):
+            told += self.cycle({"acme": ACME})["acme"]                             # 13:00
+            self.assertEqual(self.saved("acme")["ghsa"]["composer"],
+                             {"from": "2026-09-29T12:00:00Z", "resume": "2026-09-29T12:26:00Z"},
+                             "lv01 (12:21) and sf02 (12:26) filled the page: on from 12:26")
+            for _ in range(6):
+                told += self.cycle({"acme": ACME})["acme"]
+        self.assertEqual(sorted(i for i in ids(told) if i.startswith("GHSA-l")),
+                         ["GHSA-lt01-aaaa-0001", "GHSA-lv01-aaaa-0001"], "read to the end, each once")
+        self.assertFalse(any(l.startswith("type=degraded") for l in told), told)
+        self.assertNotIn("resume", self.saved("acme")["ghsa"]["composer"], "and the read completed")
+
+    def test_a_full_page_inside_one_second_without_a_next_link_is_a_hole_not_a_skip(self):
+        self.hub.next_never = True
+        self.crowd(3)                                                              # three at 12:50:00
+        told = []
+        with mock.patch.object(aw, "GHSA_PER_PAGE", 2):
+            for _ in range(6):
+                told += self.cycle({"acme": ACME})["acme"]
+        self.assertIn("type=degraded sub=ghsa detail=composer: ValueError: a full page of advisories updated "
+                      "at 2026-09-29T12:50:00Z and no next page named", told)
+        self.assertEqual(self.saved("acme")["ghsa"]["composer"],
+                         {"from": "2026-09-29T12:00:00Z", "resume": "2026-09-29T12:50:00Z"},
+                         "held at that second, loudly; nothing after it is passed over")
+        self.assertNotIn("GHSA-cr99-aaaa-0099", ids(told))
+
+    def test_a_held_match_keeps_githubs_walk_at_its_own_page(self):
+        # Were a hold to reset the slice to the read's start and drop the cursor, a walk longer than
+        # one cycle would go back to its start every cycle KEV stayed down.
+        self.hub.fail["kev"] = self.http_error(aw.KEV_URL, 503, "Service Unavailable")
+        with mock.patch.object(aw, "GHSA_PER_PAGE", 2), mock.patch.object(aw, "GHSA_MAX_PAGES", 1):
+            self.cycle({"acme": ACME})                                             # 13:00: lv01, sf02
+            first = self.saved("acme")["ghsa"]["composer"]["after"]
+            self.cycle({"acme": ACME})                                             # 14:00: sf03 waits
+            self.assertEqual(self.saved("acme")["ghsa"]["composer"],
+                             {"from": "2026-09-29T12:00:00Z", "resume": "2026-09-29T12:00:00Z", "after": first},
+                             "held at sf03's own page, not walked again from 12:00")
+            self.hub.calls = []
+            self.cycle({"acme": ACME})                                             # 15:00
+            composer = [p for k, p, _ in self.hub.calls if k == "gh" and "ecosystem=composer" in p]
+            self.assertEqual(len(composer), 1)
+            self.assertIn("after=" + urllib.parse.quote(first, safe=""), composer[0])
+            del self.hub.fail["kev"]
+            told = []
+            for _ in range(8):
+                told += self.cycle({"acme": ACME})["acme"]
+        self.assertNotIn("GHSA-sf03-aaaa-0003", ids(told), "judged once KEV answers: medium, not exploited")
+        self.assertNotIn("resume", self.saved("acme")["ghsa"]["composer"], "and the walk finishes")
+
+    def test_a_hold_keeps_the_walk_at_the_first_page_that_waits(self):
+        # Matches wait on two pages; the walk must hold at the earlier one, or the match on it is
+        # never read again. Here that one is exploited, so losing it would lose a line.
+        self.hub.ghsa += [advisory("GHSA-ex01-aaaa-0001", "CVE-2026-41016", "composer", "symfony/console",
+                                   "2026-09-29T12:28:30Z", severity="low"),
+                          advisory("GHSA-sy18-aaaa-0018", "CVE-2026-42018", "composer", "symfony/process",
+                                   "2026-09-29T12:45:00Z", severity="low")]
+        self.crowd(2)
+        self.hub.kev["vulnerabilities"].append(kev_entry("CVE-2026-41016", "Symfony", "Console", "2026-09-29"))
+        self.hub.fail["kev"] = self.http_error(aw.KEV_URL, 503, "Service Unavailable")
+        with mock.patch.object(aw, "GHSA_PER_PAGE", 2), mock.patch.object(aw, "GHSA_MAX_PAGES", 4):
+            # pages: [lv01 sf02] [sf03 ex01] [un04 wd08] [sy18 cr00]: sf03, ex01 and sy18 wait on KEV
+            self.cycle({"acme": ACME})                                             # 13:00
+            held = self.saved("acme")["ghsa"]["composer"]
+            self.assertEqual(json.loads(base64.b64decode(held["after"]).decode()[len("cursor:v2:"):])[1],
+                             "GHSA-sf02-aaaa-0002", "held at the page after sf02: sf03's and ex01's")
+            del self.hub.fail["kev"]
+            told = []
+            for _ in range(4):
+                told += self.cycle({"acme": ACME})["acme"]
+        self.assertEqual(ids(told).count("GHSA-ex01-aaaa-0001"), 1, told)
+        self.assertIn(" id=GHSA-ex01-aaaa-0001 ", " ".join(l for l in told if "exploited=yes" in l))
 
     def test_a_failed_ecosystem_holds_its_window_and_the_others_move(self):
         real = self.hub.gh_api
@@ -971,6 +1100,80 @@ class NvdPagingAndWindows(Base):
                 told += self.cycle({"zlib-co": ZLIB})["zlib-co"]
         self.assertEqual(sorted(ids(told)), cids, "every one, once")
         self.assertEqual(sorted(self.saved("zlib-co")["nvd"]["zlib"]), ["from"], "caught up")
+
+    def test_a_completed_half_reads_on_and_loses_nothing_past_it(self):
+        # Moving the window on, as for a whole read, once the first half completes would lose what
+        # lies past it.
+        early = [("CVE-2026-44210", 10), ("CVE-2026-44220", 20)]
+        late = [("CVE-2026-442%d" % m, m) for m in (31, 35, 39, 43, 47, 51, 55)]
+        for cid, minute in early + late:
+            self.hub.nvd.append(nvd_cve(cid, nvd_at(T0 + timedelta(minutes=minute)), "zlib bug."))
+        self.hub.nvd_newest_first = True
+        told = []
+        with mock.patch.object(aw, "NVD_PER_PAGE", 2), mock.patch.object(aw, "NVD_MAX_PAGES", 2):
+            told += self.cycle({"zlib-co": ZLIB})["zlib-co"]                    # 13:00: the newest four
+            self.assertEqual(sorted(ids(told)), ["CVE-2026-44243", "CVE-2026-44247", "CVE-2026-44251",
+                                                 "CVE-2026-44255"])
+            self.assertEqual(self.saved("zlib-co")["nvd"]["zlib"]["until"], "2026-09-29T12:30:00Z")
+            self.now = T0 + timedelta(hours=7)                                  # 19:00: well past the overlap
+            told += self.cycle({"zlib-co": ZLIB})["zlib-co"]                    # the first half, whole
+            self.assertEqual(self.saved("zlib-co")["nvd"]["zlib"]["resume"], "2026-09-29T12:30:00Z",
+                             "on from the half's end, not from now less the overlap")
+            for _ in range(12):
+                told += self.cycle({"zlib-co": ZLIB})["zlib-co"]
+        self.assertEqual(sorted(ids(told)), sorted(cid for cid, _ in early + late), "three lay past the first "
+                         "read, unread, beyond the half: each is told, once")
+        self.assertEqual(sorted(self.saved("zlib-co")["nvd"]["zlib"]), ["from"], "caught up")
+
+    def test_a_halved_read_catches_up_while_new_cves_keep_arriving(self):
+        # Widened back to now at once after a half completes, the read is cut and halved again, and
+        # under steady inflow falls behind for good (a backlog of 20, newest first, 4 a cycle, one new
+        # CVE an hour: never caught up). It widens step by step.
+        self.hub.nvd_newest_first = True
+        cids = []
+        for i in range(20):
+            cid = "CVE-2026-45%03d" % i
+            self.hub.nvd.append(nvd_cve(cid, nvd_at(T0 + timedelta(seconds=150 * (i + 1))), "zlib bug %d." % i))
+            cids.append(cid)
+        told, caught_up = [], None
+        with mock.patch.object(aw, "NVD_PER_PAGE", 2), mock.patch.object(aw, "NVD_MAX_PAGES", 2):
+            for n in range(1, 46):
+                cid = "CVE-2026-46%03d" % n
+                self.hub.nvd.append(nvd_cve(cid, nvd_at(self.now - timedelta(minutes=30)), "zlib new %d." % n))
+                cids.append(cid)
+                told += self.cycle({"zlib-co": ZLIB})["zlib-co"]
+                if set(ids(told)) >= set(cids) and sorted(self.saved("zlib-co")["nvd"]["zlib"]) == ["from"]:
+                    caught_up = n
+                    break
+        self.assertIsNotNone(caught_up, "not caught up in 45 cycles: %d of %d told" % (len(set(ids(told))), len(cids)))
+        self.assertEqual(len(ids(told)), len(set(ids(told))), "each told once")
+
+    def test_a_halved_windows_end_that_is_not_ahead_of_its_start_and_behind_now_is_ignored(self):
+        for n, until in enumerate(("2026-09-29T11:00:00Z", "2026-09-29T12:00:00Z", "2026-09-29T15:00:00Z")):
+            with self.subTest(until=until):
+                cid = "CVE-2026-4430%d" % n
+                self.hub.nvd.append(nvd_cve(cid, nvd_at(T0 + timedelta(minutes=30 + n)), "zlib bug."))
+                self.states["zlib-co"]["nvd"]["zlib"] = {"from": "2026-09-29T12:00:00Z", "until": until}
+                self.hub.calls = []
+                out = self.cycle({"zlib-co": ZLIB}, advance=False)["zlib-co"]
+                (q,) = self.asked()
+                self.assertEqual((q["pubStartDate"], q["pubEndDate"]),
+                                 ("2026-09-29T12:00:00.000", "2026-09-29T13:00:00.000"), "the whole window")
+                self.assertIn(cid, ids(out))
+
+    def test_a_hold_inside_a_halved_window_keeps_the_part_it_is_in(self):
+        # Without `until`, the re-read would be the whole window again.
+        strict = {"keywords": ["zlib"], "min_severity": "high"}
+        self.cycle({"zlib-strict": strict})                                     # 13:00: seeds
+        self.states["zlib-strict"]["nvd"]["zlib"] = {"from": "2026-09-29T13:00:00Z", "until": "2026-09-29T13:30:00Z"}
+        self.hub.nvd.append(nvd_cve("CVE-2026-44400", nvd_at(T0 + timedelta(hours=1, minutes=20)), "zlib bug.",
+                                    severity="LOW"))
+        self.hub.fail["kev"] = self.http_error(aw.KEV_URL, 503, "Service Unavailable")
+        out = self.cycle({"zlib-strict": strict})["zlib-strict"]                # 14:00: it waits on KEV
+        self.assertNotIn("CVE-2026-44400", ids(out))
+        self.assertEqual(self.saved("zlib-strict")["nvd"]["zlib"],
+                         {"from": "2026-09-29T13:00:00Z", "resume": "2026-09-29T13:20:00Z",
+                          "until": "2026-09-29T13:30:00Z"})
 
     def test_a_full_read_inside_one_second_steps_past_it_and_says_so(self):
         # In publication order, but more than a read's worth published in the window's first
@@ -1328,6 +1531,46 @@ class GithubsCursor(unittest.TestCase):
         self.assertIsNone(aw.next_cursor(aw._split_included(included(prev_only))[0]))
         both = prev_only + ", " + self.NEXT
         self.assertEqual(aw.next_cursor(aw._split_included(included(both))[0]), CURSOR)
+
+    def test_rel_is_read_wherever_it_stands_and_whatever_it_lists(self):
+        url = "<https://api.github.com/advisories?per_page=2&after=%s>" % urllib.parse.quote(CURSOR, safe="")
+        for params in ('; title="more"; rel="next"', '; rel="next last"', ";REL=next", '; rel = "next"'):
+            with self.subTest(params=params):
+                self.assertEqual(aw.next_cursor(aw._split_included(included(url + params))[0]), CURSOR)
+        for params in ('; rel="nextish"', '; title="next"', '; rel="prev"'):
+            with self.subTest(params=params):
+                self.assertIsNone(aw.next_cursor(aw._split_included(included(url + params))[0]))
+
+    def test_a_cursor_is_exact_not_even_a_trailing_newline(self):
+        # `$` would match before a final newline.
+        self.assertTrue(aw.GH_CURSOR.match(CURSOR))
+        for bad in (CURSOR + "\n", CURSOR + "\r\n", "\n" + CURSOR, CURSOR + "=" * 3):
+            self.assertIsNone(aw.GH_CURSOR.match(bad), repr(bad))
+        link = '<https://api.github.com/advisories?after=%s%%0A>; rel="next"' % urllib.parse.quote(CURSOR, safe="")
+        with self.assertRaises(ValueError):
+            aw.next_cursor(aw._split_included(included(link))[0])
+
+    def test_a_failure_carries_the_status_gh_reported(self):
+        for stderr, status in (("gh: Validation Failed (HTTP 422)\n", 422),
+                               ("gh: API rate limit exceeded for user. (HTTP 403)\n", 403),
+                               ("HTTP 502: Bad Gateway (https://api.github.com/advisories?per_page=100)\n", 502),
+                               ("error connecting to api.github.com\n", None)):
+            class Failed(object):
+                returncode, stdout = 1, ""
+            Failed.stderr = stderr
+            with mock.patch.object(aw, "GH", "/usr/bin/gh"), \
+                    mock.patch.object(aw.subprocess, "run", lambda *a, **k: Failed()):
+                with self.assertRaises(RuntimeError) as caught:
+                    _real_gh_api("/advisories?after=" + CURSOR, paged=True)
+            self.assertEqual(caught.exception.status, status, stderr)
+            self.assertTrue(str(caught.exception).startswith("gh api /advisories failed: "))
+
+    def test_only_a_refusal_says_anything_about_the_cursor(self):
+        for status, refused in ((400, True), (404, True), (410, True), (422, True), (401, False), (403, False),
+                                (408, False), (429, False), (500, False), (502, False), (None, False)):
+            self.assertEqual(aw.refuses_cursor(gh_failure(status)), refused, status)
+        self.assertFalse(aw.refuses_cursor(aw.subprocess.TimeoutExpired(["gh"], 45)))
+        self.assertFalse(aw.refuses_cursor(ValueError("the advisories answer is not a list")))
 
     def test_a_next_page_without_a_readable_cursor_is_an_error_not_the_end(self):
         for after in ("", "abc%0Aerror:%20forged", "abc def", "abc%26per_page%3D1", "a" * 600, "x%3D%3D%3D%3D"):
