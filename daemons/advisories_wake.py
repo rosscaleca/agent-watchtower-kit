@@ -16,13 +16,19 @@ Four public, read-only feeds, each fetched ONCE per cycle however many profiles 
          gh, as for the github daemon). An advisory is NEW when it was published or reviewed at or
          after the slice's floor: reviewed advisories are what carry package data, and an advisory
          first published unreviewed becomes matchable the moment GitHub reviews it.
-  nvd    NVD's CVE API 2.0, only for a profile with ``keywords``. A keyword matches a CVE's CPE vendor
-         or product when NVD has analysed it (``via=cpe``), else a whole word of its description
-         (``via=text``: NVD's backlog leaves most new CVEs without CPE data for days or weeks).
+  nvd    NVD's CVE API 2.0, only for a profile with ``keywords``. A keyword matches the vendor or
+         product of a CPE NVD marks vulnerable, once it has analysed the CVE (``via=cpe``; a platform
+         the product runs on is not a match), else a whole word of its description (``via=text``:
+         NVD's backlog leaves most new CVEs without CPE data for days or weeks).
   epss   FIRST's exploit-probability score for every CVE about to be announced. Enrichment only: a
          failure is a ``degraded sub=epss`` line and the score falls back to the one GitHub embeds in
          the advisory, else ``?``. It never holds a line back, except that ``epss_min`` cannot lift a
          below-``min_severity`` item without a score.
+
+A ghsa or nvd match below ``min_severity`` that KEV (exploited) or EPSS (``epss_min``) could still lift,
+in a cycle where that feed did not answer, is neither announced nor dropped: its slice keeps its
+floor, and the next cycle re-reads from where the match was found (``resume``), until the feed answers
+and the match is judged. An unknown is never let through: a line is a same-day alert to a client.
 
 Per profile config::
 
@@ -42,6 +48,10 @@ and, optionally, top-level (one daemon, one NVD key)::
 
 The NVD key is read into a request header in-process only, never printed, logged or put in a URL.
 
+A bare string where a list is meant is a list of one. A block that names a vendor, ecosystem or keyword
+but none of them valid matches nothing: the daemon says so once per start (``error: advisories: …``)
+and keeps the profile's state file fresh, since the watchdog counts that block as configured.
+
 Cadence: the feeds are read hourly (POLL_SECS, plus up to JITTER_SECS so a fleet of hosts does not
 arrive on the hour together). A cycle with a hole is retried sooner, after RETRY_SECS doubling back up
 to the hourly cadence. The loop itself ticks every TICK_SECS and touches each profile's state file, so
@@ -50,12 +60,15 @@ daemon between hourly reads. ``since`` in the file is the last completed feed cy
 shows how old the last read is.
 
 First look, per slice: a fresh install, a newly added ecosystem or keyword, or a profile turning
-``kev_alert`` on, SEEDS silently: the KEV catalog as it stands is remembered, and a GHSA or NVD slice
-starts its window at that moment. Nothing that existed before it is announced. After that each slice
-re-reads its last OVERLAP every cycle (the seen memory absorbs the repeat), so an advisory indexed late
-is still caught. Dedupe is per profile, in ``seen`` (``_seen``): ``kev:<cve>`` for every catalog entry,
-``ghsa:<id>`` and ``cve:<cve>`` for what was announced. An NVD match on a CVE a GHSA line already
-announced is not announced again.
+``kev_alert`` on (or back on: the look is forgotten while it is off), SEEDS silently: the KEV catalog
+as it stands is remembered, and a GHSA or NVD slice starts its window at that moment. Nothing that
+existed before it is announced. After that each slice re-reads its last OVERLAP every cycle (the seen
+memory absorbs the repeat), so an advisory indexed late is still caught. A GHSA or NVD read cut short
+by its page cap keeps its floor and resumes where it stopped next cycle (``resume`` in the slice), so
+a burst delays, never drops. Dedupe is per profile, in ``seen`` (``_seen``): ``kev:<cve>`` for every
+catalog entry, ``ghsa:<id>`` and ``cve:<cve>`` for what was announced. An NVD match on a CVE a KEV or
+GHSA line already announced is not announced again; a KEV line and a GHSA line for one CVE are both
+told (each says something the other does not: exploited, and which package).
 
 Advisory text is attacker-influenced (a package author, a CVE description). It reaches a line only
 after whitespace is collapsed, control and format characters are dropped and it is capped; ids are
@@ -69,6 +82,7 @@ Event lines::
       exploited=yes|no|? epss=0.02 | <summary> ts=…
   type=advisory src=nvd id=CVE-… keyword="php" via=cpe|text severity=high exploited=no epss=0.01
       | <description> ts=…
+  error: advisories: nothing in the block can be matched — <why> ts=…   (once per daemon start)
 """
 import fnmatch
 import json
@@ -128,6 +142,8 @@ GH_TIMEOUT_SECS = 45
 GHSA_PER_PAGE = 100
 #: Pages per ecosystem per cycle. A full last page is not a hole: the next cycle resumes where this
 #: one stopped (`resume` in the slice), with the same floor, so a bulk re-touch delays, never drops.
+#: The one thing the keyset cannot page through is a full page updated in ONE second: the read steps
+#: past that second, and says so once, as a hole (`crowded:` in `seen` remembers it was said).
 GHSA_MAX_PAGES = 10
 #: KEV entries looked up on GitHub by CVE per cycle (for a profile's `ecosystems`). The rest wait,
 #: unremembered, for the next cycle. Answers are kept in memory for XREF_TTL_SECS.
@@ -135,12 +151,16 @@ XREF_MAX_PER_CYCLE = 25
 XREF_TTL_SECS = 6 * 3600
 
 NVD_PER_PAGE = 200
+#: Pages per keyword per cycle. As for GHSA, a read cut short here is not a hole: NVD answers in
+#: publication order, so the next cycle resumes at the last CVE read (`resume` in the slice), with
+#: the same floor. A read that is not in that order holds its window instead, and says so as a hole.
 NVD_MAX_PAGES = 5
 #: NVD refuses a publication window longer than 120 days.
 NVD_MAX_RANGE = timedelta(days=119)
 #: NVD's own guidance without a key is one request every six seconds (5 per rolling 30 s).
 NVD_GAP_SECS = 6.0
 NVD_GAP_KEYED_SECS = 1.0
+#: CVEs per EPSS request (one URL holds them all, comma-separated).
 EPSS_BATCH = 100
 
 #: A summary or description is cut to this; the session reads the advisory itself.
@@ -157,8 +177,12 @@ SEVERITY_RANK = {"low": 1, "medium": 2, "moderate": 2, "high": 3, "critical": 4}
 
 #: The dedup memory. `kev` holds the whole catalog (1,810 entries at 2026-11-30, growing a few
 #: hundred a year), touched every cycle; `ghsa` and `cve` hold what was announced, and need only
-#: outlive the OVERLAP they can be returned in. Generous: per profile, a few lines a day.
-SEEN_CAPS = {"kev": 8000, "ghsa": 2000, "cve": 4000}
+#: outlive the OVERLAP they can be returned in. Generous: per profile, a few lines a day. `crowded`
+#: holds the GHSA seconds already reported as stepped past, so the overlap's re-read does not repeat it.
+SEEN_CAPS = {"kev": 8000, "ghsa": 2000, "cve": 4000, "crowded": 200}
+
+#: The keys that make a block name something to match.
+MATCHERS = ("vendors", "ecosystems", "keywords")
 
 os.environ["PATH"] = ":".join([
     os.path.expanduser("/etc/profiles/per-user/%s/bin" % os.environ.get("USER", "")),
@@ -307,6 +331,21 @@ def _norm_pkg(eco, name):
     return name
 
 
+def _listed(cfg, key, problems):
+    """``cfg[key]`` as a list. A bare string is a list of one, as an ecosystem's globs already are
+    (iterated, ``"php"`` would be the keywords ``p`` and ``h``); anything else that is not a list is a
+    problem, and nothing."""
+    raw = cfg.get(key)
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, list):
+        return raw
+    problems.append("%s ignored: not a list" % key)
+    return []
+
+
 def rules_of(cfg):
     """``(Rules or None, problems)``. None when there is nothing to match: no block, or one with no
     vendor, ecosystem or keyword left after validation. Each problem is a sentence for the daemon log;
@@ -315,7 +354,7 @@ def rules_of(cfg):
     if not isinstance(cfg, dict):
         return None, problems
     vendors = []
-    for v in cfg.get("vendors") or []:
+    for v in _listed(cfg, "vendors", problems):
         if isinstance(v, str) and v.strip():
             vendors.append(v.strip().lower())
         else:
@@ -337,7 +376,7 @@ def rules_of(cfg):
         else:
             problems.append("ecosystem %r ignored: no package globs" % (eco,))
     keywords = []
-    for k in cfg.get("keywords") or []:
+    for k in _listed(cfg, "keywords", problems):
         if (isinstance(k, str) and k.strip() and len(k.strip()) <= KEYWORD_CAP
                 and re.search(r"[A-Za-z0-9]", k)):
             if k.strip().lower() not in [x.lower() for x in keywords]:
@@ -358,6 +397,13 @@ def rules_of(cfg):
         return None, problems
     return Rules(vendors, ecosystems, keywords, min_rank, cfg.get("kev_alert", True) is not False,
                  epss_min), problems
+
+
+def names_a_matcher(cfg):
+    """Does the block name a vendor, ecosystem or keyword, valid or not? The watchdog's own test for a
+    configured profile (``SOURCES["advisories"]`` there), so the two agree on which profiles keep a
+    state file: one that names only invalid matchers is idle here, not unconfigured."""
+    return isinstance(cfg, dict) and any(cfg.get(k) for k in MATCHERS)
 
 
 def _word(needle, hay):
@@ -398,12 +444,16 @@ def package_matches(rules, vulns):
 
 
 def _cpes(cve):
-    """``[(vendor, product)]`` from an NVD CVE's configurations."""
+    """``[(vendor, product)]`` of the CPEs an NVD CVE's configurations mark ``vulnerable``. A
+    platform the vulnerable product runs on (``vulnerable: false``: Windows, Linux, Android under a
+    third-party app) is context, not the product, so ``windows`` does not match that app."""
     out = []
     for conf in cve.get("configurations") or []:
         for node in (conf.get("nodes") or []) if isinstance(conf, dict) else []:
             for match in (node.get("cpeMatch") or []) if isinstance(node, dict) else []:
-                criteria = match.get("criteria") if isinstance(match, dict) else None
+                if not isinstance(match, dict) or match.get("vulnerable") is not True:
+                    continue
+                criteria = match.get("criteria")
                 parts = criteria.split(":") if isinstance(criteria, str) else []
                 if len(parts) > 4:
                     out.append((parts[3], parts[4]))
@@ -468,10 +518,11 @@ def passes(rules, severity, score, exploited):
 
 def http_get_json(url, headers=None):
     """One GET of a public JSON feed. ``headers`` carries the NVD key, when there is one, and is
-    never printed."""
-    hdrs = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    hdrs.update(headers or {})
-    req = urllib.request.Request(url, headers=hdrs)
+    never printed. It is sent to ``url``'s host only: urllib copies a request's ordinary headers onto
+    a redirect, to whatever host and scheme the 3xx names, and an unredirected header stays behind."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    for name, value in (headers or {}).items():
+        req.add_unredirected_header(name, value)
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECS) as resp:
         body = resp.read(HTTP_MAX_BYTES + 1)
     if len(body) > HTTP_MAX_BYTES:
@@ -509,7 +560,9 @@ def nvd_url(keyword, start, end, index):
 
 
 def epss_url(cves):
-    return EPSS_URL + "?" + urllib.parse.urlencode([("cve", ",".join(cves))])
+    """One batch. ``limit`` is the batch's own size: FIRST answers a page of 100 rows unless asked,
+    so a batch larger than that would come back cut short, its rest read as "no score yet"."""
+    return EPSS_URL + "?" + urllib.parse.urlencode([("cve", ",".join(cves)), ("limit", len(cves))])
 
 
 class Feeds(object):
@@ -571,11 +624,16 @@ class Feeds(object):
         return self._once(("kev",), fetch)
 
     def ghsa(self, eco, since):
-        """``(advisories, complete, resume)``: reviewed advisories in ``eco`` updated at or after
-        ``since``, oldest update first, paged by keyset on ``updated_at`` up to GHSA_MAX_PAGES.
-        ``resume`` is where an incomplete read stopped."""
+        """``(advisories, complete, resume, crowded)``: reviewed advisories in ``eco`` updated at or
+        after ``since``, oldest update first, paged by keyset on ``updated_at`` up to GHSA_MAX_PAGES.
+        ``resume`` is where an incomplete read stopped. ``crowded`` lists the seconds a full page was
+        stepped past: the keyset is the second, so whatever else was updated in that second is not read.
+
+        (GitHub's cursor, ``after=``, would page through such a second, but it travels only in the
+        ``Link`` response header: reading it means parsing ``gh api --include`` output and putting a
+        server-issued token on gh's command line. So the step stays, and is reported, not silent.)"""
         def fetch():
-            items, ids, q = [], set(), since
+            items, ids, q, crowded = [], set(), since, []
             for _ in range(GHSA_MAX_PAGES):
                 page = gh_api(ghsa_path(eco, q))
                 self._after()
@@ -587,16 +645,17 @@ class Feeds(object):
                         ids.add(gid)
                         items.append(adv)
                 if len(page) < GHSA_PER_PAGE:
-                    return items, True, None
+                    return items, True, None, crowded
                 last = _seen.parse_ts(page[-1].get("updated_at") if isinstance(page[-1], dict) else None)
                 if last is None:
                     raise ValueError("a full page whose last advisory has no updated_at")
                 floor = _seen.parse_ts(q)
                 if floor is not None and last <= floor:
                     # A full page all updated in one second: step past it rather than ask forever.
+                    crowded.append(iso(floor))
                     last = floor + timedelta(seconds=1)
                 q = iso(last)
-            return items, False, q
+            return items, False, q, crowded
         return self._once(("ghsa", eco, since), fetch)
 
     def ghsa_by_cve(self, cve):
@@ -624,8 +683,11 @@ class Feeds(object):
         return vulns
 
     def nvd(self, keyword, start, end):
-        """``(cves, complete)``: NVD's CVEs for ``keyword`` published in [start, end]. A refusal
-        that means "too fast" (403, 429, 503) stops NVD for the rest of the cycle."""
+        """``(cves, complete, resume)``: NVD's CVEs for ``keyword`` published in [start, end], in
+        NVD's order (publication time, oldest first), up to NVD_MAX_PAGES. ``resume`` is where an
+        incomplete read stopped: the last CVE's publication time, or None when the CVEs read were not
+        in publication order (so no time is safe to resume from). A refusal that means "too fast"
+        (403, 429, 503) stops NVD for the rest of the cycle."""
         def fetch():
             if self._nvd_blocked is not None:
                 raise RuntimeError("not asked: NVD refused this cycle (%s)" % self._nvd_blocked)
@@ -653,8 +715,11 @@ class Feeds(object):
                 out.extend(v["cve"] for v in vulns if isinstance(v, dict) and isinstance(v.get("cve"), dict))
                 index += len(vulns)
                 if not vulns or index >= total:
-                    return out, True
-            return out, False
+                    return out, True, None
+            stamps = [_seen.parse_ts(c.get("published")) for c in out]
+            if not stamps or None in stamps or stamps != sorted(stamps):
+                return out, False, None
+            return out, False, stamps[-1]
         return self._once(("nvd", keyword.lower(), start, end), fetch)
 
     def epss(self, cves):
@@ -682,6 +747,11 @@ class Feeds(object):
     def epss_known(self, cves):
         return dict((c, self._epss.get(c)) for c in cves)
 
+    def epss_answered(self, cve):
+        """Did FIRST answer for ``cve`` this cycle? A None score it answered is "no score yet"; one
+        from a batch that failed is unknown."""
+        return cve in self._epss
+
 
 # --------------------------------------------------------------------------
 # one profile's cycle
@@ -689,14 +759,17 @@ class Feeds(object):
 
 class Candidate(object):
     """A match waiting for its EPSS score and the severity gate. ``head`` is a function of the
-    score's text and the exploited flag, so no fetched text is ever used as a template."""
+    score's text and the exploited flag, so no fetched text is ever used as a template. ``where`` is
+    the slice a ghsa or nvd match was read in and ``at`` its place in that read (GitHub's
+    ``updated_at``, NVD's ``published``), so a match the gate cannot judge can hold its slice there."""
 
     def __init__(self, src, ident, cve, head, title, severity=None, fallback=None,
-                 dedupe=(), record=()):
+                 dedupe=(), record=(), where=None, at=None):
         self.src, self.ident, self.cve = src, ident, cve
         self.head, self.title = head, title
         self.severity, self.fallback = severity, fallback
         self.dedupe, self.record = tuple(dedupe), tuple(record)
+        self.where, self.at = where, at
 
     def line(self, score, exploited):
         return self.head(epss_text(score), exploited) + " | " + text(self.title)
@@ -719,11 +792,13 @@ def kev_candidate(cve, entry, how, pkgs):
         token(ransom.strip().lower() if isinstance(ransom, str) else ""),
         token(added[:10] if isinstance(added, str) else ""))
     after = "match=%s%s" % (how, (" " + _pkg_fields(pkgs)) if pkgs else "")
+    # Recorded as cve:<id> too, so an NVD match on the same CVE adds no second line: it says nothing
+    # the KEV line does not. A GHSA line still follows (it dedupes on ghsa:<id>): it names the package.
     return Candidate("kev", cve, cve, lambda epss, exploited: "%s epss=%s %s" % (before, epss, after),
-                     entry.get("vulnerabilityName"), dedupe=["kev:" + cve], record=["kev:" + cve])
+                     entry.get("vulnerabilityName"), dedupe=["kev:" + cve], record=["kev:" + cve, "cve:" + cve])
 
 
-def ghsa_candidate(gid, adv, pkgs):
+def ghsa_candidate(gid, adv, pkgs, where=None):
     cve = cve_id(adv.get("cve_id"))
     severity = ghsa_severity(adv)
     embedded = adv.get("epss") if isinstance(adv.get("epss"), dict) else {}
@@ -732,15 +807,31 @@ def ghsa_candidate(gid, adv, pkgs):
     return Candidate("ghsa", gid, cve,
                      lambda epss, exploited: "%s exploited=%s epss=%s" % (before, exploited, epss),
                      adv.get("summary"), severity=severity, fallback=_score(embedded.get("percentage")),
-                     dedupe=["ghsa:" + gid], record=record)
+                     dedupe=["ghsa:" + gid], record=record,
+                     where=where, at=_seen.parse_ts(adv.get("updated_at")))
 
 
-def nvd_candidate(cid, cve, keyword, via):
+def nvd_candidate(cid, cve, keyword, via, where=None):
     severity = nvd_severity(cve)
     before = "type=advisory src=nvd id=%s keyword=%s via=%s severity=%s" % (cid, quoted(keyword), via, severity)
     return Candidate("nvd", cid, cid,
                      lambda epss, exploited: "%s exploited=%s epss=%s" % (before, exploited, epss),
-                     _description(cve), severity=severity, dedupe=["cve:" + cid], record=["cve:" + cid])
+                     _description(cve), severity=severity, dedupe=["cve:" + cid], record=["cve:" + cid],
+                     where=where, at=_seen.parse_ts(cve.get("published")))
+
+
+def _waits_on(rules, cand, score, catalog, feeds, holes):
+    """The feeds that failed this cycle and could still lift ``cand`` over the severity bar it just
+    failed: ``kev`` (unread, so "exploited" is unknown) for a match with a CVE, and ``epss`` when
+    ``epss_min`` could lift it, it has no score at all (neither FIRST's nor GitHub's embedded one)
+    and FIRST did not answer for its CVE. Empty: the match was judged, and dropping it is the gate."""
+    waits = []
+    if cand.cve and catalog is None:
+        waits.append("kev")
+    if (cand.cve and score is None and rules.epss_min is not None and "epss" in holes.failures
+            and not feeds.epss_answered(cand.cve)):
+        waits.append("epss")
+    return waits
 
 
 def _kev_older(entry, floor):
@@ -773,6 +864,7 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
     now_iso = iso(now)
     seen = _seen.ordered_seen(state)
     cands, settle, advance = [], [], {}
+    reads = {}      # (feed, slice) -> (its floor as saved, this cycle's query start)
 
     # ---- KEV: the catalog, newly exploited --------------------------------------------------
     catalog = None
@@ -827,6 +919,11 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
         # match when GitHub answers, never adopted for having waited.
         if not deferred and "ghsa-xref" not in holes.failures:
             advance["kev_read"] = now.date().isoformat()
+    elif not rules.kev_alert:
+        # Off: nothing is told, so the look is forgotten. Kept, it would make turning KEV back on
+        # tell every entry added while it was off (all newer than kev_read - KEV_GRACE_DAYS); gone,
+        # that turn seeds silently, as a first look does.
+        advance["kev_read"] = None
 
     # ---- GHSA: reviewed advisories per ecosystem ---------------------------------------------
     slices = state.setdefault("ghsa", {})
@@ -842,11 +939,24 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
             continue
         floor = _seen.parse_ts(sl["from"])
         try:
-            items, complete, resume = feeds.ghsa(eco, sl.get("resume") or sl["from"])
+            items, complete, resume, crowded = feeds.ghsa(eco, sl.get("resume") or sl["from"])
         except Exception as e:
             holes.record("ghsa", "%s: %s" % (eco, describe(e)))
             note("[%s] note: ghsa %s not fetched — %s" % (profile, eco, describe(e)))
             continue
+        reads[("ghsa", eco)] = (sl["from"], _seen.parse_ts(sl.get("resume") or sl["from"]))
+        for second in crowded:
+            # Said once per second (the overlap re-reads it for two hours), as a hole: a match
+            # updated in that second past the first page was not read.
+            mark = "crowded:%s@%s" % (eco, second)
+            if mark in seen:
+                _seen.touch_seen(seen, mark)
+                continue
+            settle.append(mark)
+            holes.record("ghsa", "%s: a full page of advisories updated at %s; any more updated in that "
+                                 "second were not read" % (eco, second))
+            note("[%s] ghsa %s: more than a page of advisories updated at %s; the read stepped past "
+                 "that second" % (profile, eco, second))
         for adv in items:
             gid = ghsa_id(adv.get("ghsa_id"))
             if gid is None:
@@ -862,7 +972,7 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
             pkgs = package_matches(rules, adv.get("vulnerabilities"))
             if pkgs:
                 taken.add(gid)
-                cands.append(ghsa_candidate(gid, adv, pkgs))
+                cands.append(ghsa_candidate(gid, adv, pkgs, where=("ghsa", eco)))
         if complete:
             advance[("ghsa", eco)] = {"from": iso(max(floor, now - OVERLAP))}
         else:
@@ -883,19 +993,18 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
             note("[%s] nvd %r: first look — announcing CVEs published from %s" % (profile, keyword, now_iso))
             continue
         floor = _seen.parse_ts(sl["from"])
-        start = max(floor, now - NVD_MAX_RANGE)
-        if start > floor:
+        begin = _seen.parse_ts(sl.get("resume") or sl["from"])
+        start = max(begin, now - NVD_MAX_RANGE)
+        if start > begin:
             note("[%s] nvd %r: the window is cut to NVD's 120-day limit; CVEs published before %s are not read"
                  % (profile, keyword, iso(start)))
         try:
-            found, complete = feeds.nvd(keyword, nvd_time(start), nvd_time(now))
+            found, complete, resume = feeds.nvd(keyword, nvd_time(start), nvd_time(now))
         except Exception as e:
             holes.record("nvd", "%s: %s" % (text(keyword, 40), describe(e)))
             note("[%s] note: nvd %r not fetched — %s" % (profile, keyword, describe(e)))
             continue
-        if not complete:
-            holes.record("nvd", "%s: more than %d CVEs in the window, the rest not read"
-                         % (text(keyword, 40), NVD_PER_PAGE * NVD_MAX_PAGES))
+        reads[("nvd", low)] = (sl["from"], start)
         for cve in found:
             cid = cve_id(cve.get("id"))
             if cid is None or cid in named or str(cve.get("vulnStatus") or "").lower() == "rejected":
@@ -907,8 +1016,28 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
             via = nvd_match(keyword, cve)
             if via:
                 named.add(cid)
-                cands.append(nvd_candidate(cid, cve, keyword, via))
-        advance[("nvd", low)] = {"from": iso(max(floor, now - OVERLAP))}
+                cands.append(nvd_candidate(cid, cve, keyword, via, where=("nvd", low)))
+        if complete:
+            advance[("nvd", low)] = {"from": iso(max(floor, now - OVERLAP))}
+            continue
+        # Cut short at NVD_MAX_PAGES: as GHSA does, keep the floor and resume where the read stopped,
+        # so a burst (a broad keyword after downtime) delays, never drops.
+        cap = NVD_PER_PAGE * NVD_MAX_PAGES
+        if resume is None:
+            after = start
+            holes.record("nvd", "%s: more than %d CVEs in the window, not in publication order; "
+                                "the window holds" % (text(keyword, 40), cap))
+        elif resume.replace(microsecond=0) <= start.replace(microsecond=0):
+            after = start.replace(microsecond=0) + timedelta(seconds=1)
+            holes.record("nvd", "%s: more than %d CVEs published at %s; the rest of that second not read"
+                         % (text(keyword, 40), cap, iso(start)))
+        else:
+            after = resume
+        advance[("nvd", low)] = {"from": sl["from"]}
+        if after > floor:
+            advance[("nvd", low)]["resume"] = iso(after)
+        note("[%s] nvd %r: more than %d CVEs published since %s; the next cycle resumes at %s"
+             % (profile, keyword, cap, iso(start), iso(after)))
 
     # ---- EPSS: enrichment only ---------------------------------------------------------------
     want = sorted(set(c.cve for c in cands if c.cve))
@@ -923,9 +1052,10 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
 
     # ---- the lines, each recorded only once it is written ------------------------------------
     order = {"kev": 0, "ghsa": 1, "nvd": 2}
+    held = {}       # (feed, slice) -> [(a match no failed feed may lift unjudged, what it waits on)]
     for cand in sorted(cands, key=lambda c: (order[c.src], c.ident)):
         if any(k in seen for k in cand.dedupe):
-            continue                       # an NVD match on a CVE a GHSA line just announced
+            continue                       # an NVD match on a CVE a KEV or GHSA line just announced
         score = scores.get(cand.cve) if cand.cve else None
         if score is None:
             score = cand.fallback
@@ -934,12 +1064,34 @@ def poll_profile(profile, cfg, state, feeds=None, now=None):
         else:
             exploited = "yes" if cand.cve in catalog else "no"
         if cand.src != "kev" and not passes(rules, cand.severity, score, exploited == "yes"):
-            continue                       # unremembered: within the overlap it is judged again
+            # Unremembered either way. Judged, it is dropped (within the overlap it is judged
+            # again). Not judged, because a feed that could lift it failed, it holds its slice.
+            waits = _waits_on(rules, cand, score, catalog, feeds, holes)
+            if waits and cand.where in reads:
+                held.setdefault(cand.where, []).append((cand, waits))
+            continue
         emit(profile, cand.line(score, exploited))
         for key in cand.record:
             seen[key] = None
     for key in settle:
         seen[key] = None
+
+    # ---- a slice with an unjudged match keeps its floor and re-reads from that match ---------
+    # Moving the floor past it would lose it for good once the outage outlasts OVERLAP; `seen`
+    # absorbs whatever else the longer re-read returns.
+    for where, waiting in sorted(held.items(), key=lambda kv: kv[0]):
+        kept, start = reads[where]
+        planned = advance[where]
+        point = _seen.parse_ts(planned.get("resume") or planned["from"])
+        for cand, _ in waiting:
+            point = min(point, cand.at or start)
+        advance[where] = {"from": kept}
+        if point > _seen.parse_ts(kept):
+            advance[where]["resume"] = iso(point)
+        note("[%s] %s %s: %d match(es) wait for %s, which did not answer; the window keeps %s and "
+             "re-reads from %s" % (profile, where[0], where[1], len(waiting),
+                                   "/".join(sorted(set(w for _, ws in waiting for w in ws))), kept,
+                                   advance[where].get("resume") or kept))
 
     # ---- the windows move only after their lines are written ---------------------------------
     for key, value in advance.items():
@@ -1028,6 +1180,23 @@ def heartbeat(profile, state):
         save_state(profile, state)
 
 
+def adopt_state(profile):
+    """A profile's state as this process first loads it, written straight back.
+
+    :func:`save_state` is the only writer of the ``build`` marker, and after a restart the first feed
+    cycle can be an hour away while the heartbeat only touches the file. Until then the watchdog
+    would compare the LAST process's marker with the bytes on disk and wake every profile with a
+    false ``fleet_outdated`` (that a second restart cannot clear). :func:`load_state` normalises, so
+    the write keeps everything the next cycle's save would keep."""
+    state = load_state(profile)
+    try:
+        save_state(profile, state)
+    except Exception as e:
+        note("note: [%s] state not rewritten at load (%s): its build marker waits for the first cycle"
+             % (profile, e))
+    return state
+
+
 # --------------------------------------------------------------------------
 # the loop
 # --------------------------------------------------------------------------
@@ -1067,6 +1236,7 @@ def main():
     if not GH:
         note("note: gh not found on PATH — a profile with \"ecosystems\" reports ghsa as degraded until it is")
     states, warned, attempted, xref_cache = {}, set(), set(), {}
+    idle_states, told_unmatchable = {}, set()
     failures, retries, next_poll = 0, 0, None
     while True:
         try:
@@ -1077,7 +1247,7 @@ def main():
             time.sleep(300)
             continue
 
-        active = {}
+        active, idle = {}, []
         for profile, pcfg in (config.get("profiles") or {}).items():
             cfg = pcfg.get("advisories") if isinstance(pcfg, dict) else None
             rules, problems = rules_of(cfg)
@@ -1086,10 +1256,27 @@ def main():
                     note("note: [%s] advisories: %s" % (profile, problem))
                     warned.add((profile, problem))
             if rules is None:
+                if names_a_matcher(cfg):
+                    # The watchdog counts this profile as configured (it names a vendor, ecosystem
+                    # or keyword) but nothing it names is valid. Its state file is kept fresh, so
+                    # the watchdog sees the live daemon that read the block, not "missing — no state
+                    # file yet" every hour; and the session is told once what is wrong.
+                    idle.append(profile)
+                    if profile not in idle_states:
+                        idle_states[profile] = adopt_state(profile)
+                    if profile not in told_unmatchable:
+                        try:
+                            emit(profile, "error: advisories: nothing in the block can be matched — %s"
+                                 % text("; ".join(problems), 300))
+                            told_unmatchable.add(profile)
+                        except Exception as e:
+                            note("note: [%s] could not write to its log: %s" % (profile, e))
                 continue
+            told_unmatchable.discard(profile)
+            idle_states.pop(profile, None)
             active[profile] = cfg
             if profile not in states:
-                states[profile] = load_state(profile)
+                states[profile] = adopt_state(profile)
                 note("[%s] %s" % (profile, "first run — seeding baseline" if not states[profile]["since"]
                                   else "resumed"))
 
@@ -1128,6 +1315,11 @@ def main():
                     heartbeat(profile, states[profile])
                 except Exception as e:
                     note("note: [%s] heartbeat failed: %s" % (profile, e))
+        for profile in idle:
+            try:
+                heartbeat(profile, idle_states[profile])
+            except Exception as e:
+                note("note: [%s] heartbeat failed: %s" % (profile, e))
         time.sleep(TICK_SECS)
 
 
