@@ -16,10 +16,14 @@ KnowBe4's **Reporting API**, read-only:
 | `GET /v1/training/campaigns` | Training campaigns, with `start_date` and `end_date` |
 | `GET /v1/training/enrollments` | Each person's enrollments: module, campaign and status |
 
-Enrollment statuses seen in practice: `Passed`, `Past Due`, `In Progress`, `Not Started`.
+Enrollment statuses (from KnowBe4's public spec): `Not Started`, `In Progress`, `Completed`,
+`Passed` and `Past Due`. `Completed` is a done state, used for example by policy-acknowledgement
+campaigns. A person has finished a campaign when all their enrollments in it are `Passed` or
+`Completed`.
 
-**Phishing security tests** (`/v1/phishing/security_tests`) are optional and off by default.
-Per-person phish-prone results are sensitive: they go to the owner's private digest only.
+**Phishing security tests** (`/v1/phishing/security_tests`) are not implemented. If they are
+added later, per-person phish-prone results are sensitive and belong only in the owner's private
+digest.
 
 ## Access
 
@@ -65,7 +69,8 @@ Then probe: `python3 -I <seat>/bin/knowbe4.py probe`. It makes one `GET /v1/acco
 |---|---|
 | Pull and summary | Once a day, on the seat's daily check, typically a few hours before the digest |
 
-Be gentle with the API: the script sleeps about 0.3 s between pages and backs off on HTTP 429.
+Be gentle with the API: the script sleeps 1.2 s between pages (the API allows bursts of 50
+requests a minute) and backs off on HTTP 429.
 
 ## Signals and severities
 
@@ -91,12 +96,22 @@ The scale is the kit's. Nothing here is **Critical** by itself.
 
 ## Gotchas
 
-- **`GET /v1/training/campaigns` returns 10 rows a page whatever `per_page` says.** A pager that
-  stops on a short page sees only the first 10. The script pages until an empty page, capped at
-  200 pages.
-- **Campaign names are free text, and the date in a name can be wrong** (for example "2027.10"
-  on a campaign that started in October 2026). Use `start_date` and `end_date`, not the name.
+- **`GET /v1/training/campaigns` returns at most 10 rows unless `exclude_percentages=true` is
+  sent.** With it, all campaigns come back in one page. The script always sends it.
+- **Paging is by cursor, not `page`** (KnowBe4 deprecates `page` in November 2026). The first
+  request sends `cursor=true` and `per_page=500`; the response is an envelope,
+  `{"data": [...], "pagination": {"nextCursor": "…"}}`, and the next request sends
+  `cursor=<nextCursor>`. The script stops when `nextCursor` is missing or empty, or `data` is
+  empty, and treats a response without the envelope as an error. It is capped at 200 requests; hitting the
+  cap is an error and nothing is written.
+- **Campaign names are free text, the date in a name can be wrong** (for example "2031.04" on a
+  campaign that started in 2030), **and names repeat** ("Annual Training" every year). Use
+  `start_date` and `end_date`, not the name, and match enrollments to campaigns by
+  `campaign_id` (the script sends `include_campaign_id=true` on enrollments). It falls back to
+  the name only for an enrollment that has no id.
 - **Old leftover `Past Due` modules can sit for years.** Report them once with their age, and
   let the owner decide whether to finish or remove them.
 - **An enrollment's campaign may not be in the campaigns list** (deleted or archived campaigns).
-  Key on `campaign_name` and tolerate the gap.
+  Tolerate the gap.
+- **A campaign with no end date** is treated as open-ended and always appears in the per-campaign
+  rows, however long ago it started.

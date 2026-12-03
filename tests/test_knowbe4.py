@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """``systems/knowbe4/bin/knowbe4.py``: the read-only KnowBe4 Reporting API monitor.
 
-``urllib.request.urlopen`` is patched everywhere: no test touches the network or
+The module's opener (``knowbe4._opener``) is patched everywhere: no test touches the network or
 ``~/.local/state/watchtower``. Credentials live in temp files named by ``KNOWBE4_CRED``.
 All data is invented.
 
@@ -9,6 +9,7 @@ Run: `just test` (or `python3 -m unittest discover -s tests`).
 """
 import contextlib
 import email
+import http.client
 import io
 import json
 import os
@@ -52,9 +53,17 @@ def http_error(code):
                                   io.BytesIO(b""))
 
 
-def enr(user, campaign, module, status, assigned="2026-09-01T00:00:00.000Z"):
-    return {"enrollment_id": 1, "campaign_name": campaign, "module_name": module,
-            "status": status, "enrollment_date": assigned, "user": user}
+def env(rows, nxt=None):
+    """A cursor-paged response envelope."""
+    return {"data": rows, "pagination": {"perPage": 500, "nextCursor": nxt}}
+
+
+def enr(user, campaign, module, status, assigned="2026-09-01T00:00:00.000Z", campaign_id=None):
+    row = {"enrollment_id": 1, "campaign_name": campaign, "module_name": module,
+           "status": status, "enrollment_date": assigned, "user": user}
+    if campaign_id is not None:
+        row["campaign_id"] = campaign_id
+    return row
 
 
 class Base(unittest.TestCase):
@@ -76,12 +85,22 @@ class Base(unittest.TestCase):
         os.chmod(self.cred, mode)
 
     def run_cli(self, *argv, responses=None):
-        """Run main() with urlopen patched; returns (code, stdout, stderr, urlopen mock)."""
+        """Run main() with the opener patched; returns (code, stdout, stderr, open mock)."""
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch("urllib.request.urlopen", side_effect=[] if responses is None else responses) as uo, \
+        with self.fake_open([] if responses is None else responses) as uo, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = knowbe4.main(list(argv))
         return code, out.getvalue(), err.getvalue(), uo
+
+    @contextlib.contextmanager
+    def fake_open(self, responses):
+        """Patch knowbe4._opener; yields the mock standing for opener.open."""
+        opener = mock.Mock()
+        opener.open.side_effect = responses
+        with mock.patch.object(knowbe4, "_opener", return_value=opener), \
+                mock.patch("urllib.request.urlopen",
+                           side_effect=AssertionError("urlopen must not be used")):
+            yield opener.open
 
     def assert_no_key(self, *texts):
         for t in texts:
@@ -89,58 +108,95 @@ class Base(unittest.TestCase):
 
 
 class Paging(Base):
-    def test_continues_past_short_pages_and_stops_on_empty(self):
-        # the campaigns endpoint returns 10 rows a page whatever per_page says
-        p1, p2 = [{"n": i} for i in range(10)], [{"n": i} for i in range(10, 14)]
-        with mock.patch("urllib.request.urlopen",
-                        side_effect=[FakeResp(p1), FakeResp(p2), FakeResp([])]) as uo:
-            rows = knowbe4.fetch_all("/v1/training/campaigns", knowbe4.load_cred())
-        self.assertEqual(len(rows), 14)
-        self.assertEqual(uo.call_count, 3)
+    def fetch(self, path, responses):
+        with self.fake_open(responses) as op:
+            rows = knowbe4.fetch_all(path, knowbe4.load_cred())
+        return rows, op
 
-    def test_caps_at_200_pages_as_an_error(self):
-        with mock.patch("urllib.request.urlopen",
-                        side_effect=lambda *a, **k: FakeResp([{"n": 1}])) as uo:
-            with self.assertRaises(knowbe4.ApiError):
-                knowbe4.fetch_all("/v1/training/enrollments", knowbe4.load_cred())
-        self.assertEqual(uo.call_count, 200)
+    def test_follows_next_cursor_until_it_is_missing(self):
+        p1, p2 = [{"n": i} for i in range(10)], [{"n": i} for i in range(10, 14)]
+        rows, op = self.fetch("/v1/training/campaigns",
+                              [FakeResp(env(p1, "851810721")), FakeResp(env(p2))])
+        self.assertEqual(len(rows), 14)
+        self.assertEqual(op.call_count, 2)
+
+    def test_stops_on_null_or_empty_cursor_or_empty_data(self):
+        for resp in (env([{"n": 1}], None), env([{"n": 1}], ""),
+                     {"data": [{"n": 1}], "pagination": {"perPage": 500}},
+                     {"data": [{"n": 1}], "pagination": None}):
+            rows, op = self.fetch("/v1/training/enrollments", [FakeResp(resp)])
+            self.assertEqual(rows, [{"n": 1}])
+            self.assertEqual(op.call_count, 1)
+        rows, op = self.fetch("/v1/training/enrollments", [FakeResp(env([], "99"))])
+        self.assertEqual(rows, [])
+        self.assertEqual(op.call_count, 1)
+
+    def test_first_request_cursor_true_then_cursor_value_no_page_param(self):
+        _, op = self.fetch("/v1/training/enrollments",
+                           [FakeResp(env([{"n": 1}], "abc123")), FakeResp(env([{"n": 2}]))])
+        urls = [c.args[0].full_url for c in op.call_args_list]
+        self.assertTrue(urls[0].startswith("https://us.api.knowbe4.com/v1/training/enrollments?"))
+        self.assertIn("cursor=true", urls[0])
+        self.assertIn("per_page=500", urls[0])
+        self.assertIn("cursor=abc123", urls[1])
+        self.assertNotIn("cursor=true", urls[1])
+        for u in urls:
+            self.assertNotIn("page=", u.replace("per_page=", ""))
+
+    def test_next_cursor_is_url_quoted(self):
+        _, op = self.fetch("/v1/training/enrollments",
+                           [FakeResp(env([{"n": 1}], "a b&c=d")), FakeResp(env([]))])
+        url = op.call_args_list[1].args[0].full_url
+        self.assertIn("cursor=a%20b%26c%3Dd", url)
+
+    def test_campaigns_send_exclude_percentages_and_enrollments_include_campaign_id(self):
+        _, op = self.fetch("/v1/training/campaigns", [FakeResp(env([]))])
+        self.assertIn("exclude_percentages=true", op.call_args.args[0].full_url)
+        self.assertNotIn("include_campaign_id", op.call_args.args[0].full_url)
+        _, op = self.fetch("/v1/training/enrollments", [FakeResp(env([]))])
+        self.assertIn("include_campaign_id=true", op.call_args.args[0].full_url)
+        self.assertNotIn("exclude_percentages", op.call_args.args[0].full_url)
+
+    def test_response_without_envelope_is_an_error_naming_the_path(self):
+        for bad in ([{"n": 1}], {"rows": []}, {"data": "x"}):
+            with self.assertRaises(knowbe4.ApiError) as cm:
+                self.fetch("/v1/training/campaigns", [FakeResp(bad)])
+            self.assertIn("/v1/training/campaigns", str(cm.exception))
+
+    def test_caps_at_200_requests_as_an_error(self):
+        with self.assertRaises(knowbe4.ApiError):
+            with self.fake_open(lambda *a, **k: FakeResp(env([{"n": 1}], "more"))) as op:
+                try:
+                    knowbe4.fetch_all("/v1/training/enrollments", knowbe4.load_cred())
+                finally:
+                    self.assertEqual(op.call_count, 200)
 
     def test_cli_cap_exits_1_and_pull_writes_nothing(self):
         out_dir = os.path.join(self.tmp.name, "pulls")
         code, out, err, uo = self.run_cli("pull", "--out", out_dir,
-                                          responses=lambda *a, **k: FakeResp([{"n": 1}]))
+                                          responses=lambda *a, **k: FakeResp(env([{"n": 1}], "more")))
         self.assertEqual(code, 1)
         self.assertIn("cap", err)
         self.assertEqual(uo.call_count, 200)
         self.assertFalse(os.path.exists(out_dir))
         self.assert_no_key(out, err)
 
-    def test_cli_pull_pages_past_short_pages_until_empty(self):
+    def test_cli_pull_follows_cursor_across_pages(self):
         out_dir = os.path.join(self.tmp.name, "pulls")
         p1 = [{"campaign_id": i, "name": "C%d" % i} for i in range(10)]
         p2 = [{"campaign_id": 10, "name": "C10"}]
         code, out, err, uo = self.run_cli("pull", "--out", out_dir, responses=[
-            FakeResp(p1), FakeResp(p2), FakeResp([]), FakeResp([enr(PAT, "C1", "A", "Passed")]),
-            FakeResp([])])
+            FakeResp(env(p1, "c1")), FakeResp(env(p2)),
+            FakeResp(env([enr(PAT, "C1", "A", "Passed")]))])
         self.assertEqual(code, 0, err)
-        self.assertEqual(uo.call_count, 5)
+        self.assertEqual(uo.call_count, 3)
         self.assertIn("campaigns: 11", out)
 
-    def test_requests_per_page_500_and_incrementing_page(self):
-        with mock.patch("urllib.request.urlopen",
-                        side_effect=[FakeResp([{"n": 1}]), FakeResp([])]) as uo:
-            knowbe4.fetch_all("/v1/training/enrollments", knowbe4.load_cred())
-        urls = [c.args[0].full_url for c in uo.call_args_list]
-        self.assertIn("per_page=500", urls[0])
-        self.assertIn("page=1", urls[0])
-        self.assertIn("page=2", urls[1])
-        self.assertTrue(urls[0].startswith("https://us.api.knowbe4.com/v1/training/enrollments?"))
-
-    def test_sleeps_between_pages(self):
-        with mock.patch("urllib.request.urlopen",
-                        side_effect=[FakeResp([{"n": 1}]), FakeResp([])]):
-            knowbe4.fetch_all("/v1/training/enrollments", knowbe4.load_cred())
-        self.sleep.assert_called_with(0.3)
+    def test_paces_requests_at_least_1_2_seconds(self):
+        self.assertGreaterEqual(knowbe4.PAGE_PAUSE, 1.2)
+        self.fetch("/v1/training/enrollments",
+                   [FakeResp(env([{"n": 1}], "c1")), FakeResp(env([{"n": 2}]))])
+        self.sleep.assert_called_with(knowbe4.PAGE_PAUSE)
 
 
 class Requests(Base):
@@ -194,6 +250,51 @@ class Requests(Base):
         cm.exception.close()
         self.assertEqual(cm.exception.code, 302)
         self.assertEqual(calls, ["http://us.api.knowbe4.com/v1/account"])
+
+    def test_get_json_really_refuses_redirects(self):
+        """End to end: remove the refusal from the real request path and this fails."""
+        calls = []
+
+        class Fake(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                calls.append(req.full_url)
+                hdrs = email.message_from_string("Location: https://evil.example/x\n")
+                resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, 302)
+                resp.msg = "Found"
+                return resp
+
+        real = knowbe4.build_opener
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(knowbe4, "build_opener",
+                               side_effect=lambda *h: real(Fake, *h)), \
+                mock.patch("urllib.request.urlopen",
+                           side_effect=AssertionError("urlopen must not be used")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = knowbe4.main(["probe"])
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, ["https://us.api.knowbe4.com/v1/account"])
+        self.assertIn("302", err.getvalue())
+        self.assert_no_key(out.getvalue(), err.getvalue())
+
+    def test_opener_has_refusing_redirect_handler(self):
+        handlers = [type(h) for h in knowbe4._opener().handlers]
+        self.assertIn(knowbe4.NoRedirect, handlers)
+        self.assertNotIn(urllib.request.HTTPRedirectHandler, handlers)
+
+    def test_truncated_response_is_clean_exit_1(self):
+        for exc in (http.client.IncompleteRead(b"par"), http.client.BadStatusLine("x")):
+            code, out, err, _ = self.run_cli("probe", responses=[exc])
+            self.assertEqual(code, 1)
+            self.assertIn("error:", err)
+            self.assertIn("/v1/account", err)
+            self.assertNotIn("Traceback", err)
+            self.assert_no_key(out, err)
+
+    def test_probe_success_keeps_key_out_of_stderr(self):
+        code, out, err, _ = self.run_cli("probe", responses=[FakeResp(ACCOUNT)])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assert_no_key(out, err)
 
     def test_redirect_status_is_exit_1_naming_path_only(self):
         code, out, err, _ = self.run_cli("probe", responses=[http_error(302)])
@@ -298,7 +399,7 @@ class Pull(Base):
         enrs = enrs if enrs is not None else [enr(PAT, "Fall 2026", "Phishing 101", "Passed"),
                                               enr(SAM, "Fall 2026", "Phishing 101", "Past Due")]
         return self.run_cli("pull", "--out", self.out_dir, responses=[
-            FakeResp(camps), FakeResp([]), FakeResp(enrs), FakeResp([])])
+            FakeResp(env(camps)), FakeResp(env(enrs))])
 
     def test_pull_writes_files_0600_in_0700_dir(self):
         code, out, err, _ = self.pull()
@@ -337,8 +438,7 @@ class Pull(Base):
         with open(blocker, "w") as f:
             f.write("x")
         code, out, err, _ = self.run_cli("pull", "--out", os.path.join(blocker, "sub"),
-                                         responses=[FakeResp([]), FakeResp([]),
-                                                    FakeResp([]), FakeResp([])])
+                                         responses=[FakeResp(env([])), FakeResp(env([]))])
         self.assertEqual(code, 1)
         self.assertIn("error:", err)
         self.assertNotIn("Traceback", err)
@@ -355,7 +455,7 @@ class Pull(Base):
             f.write("[]")
         os.chmod(loose, 0o644)
         code, _, err, _ = self.run_cli("pull", "--out", out_dir, responses=[
-            FakeResp([]), FakeResp([enr(PAT, "C", "A", "Passed")]), FakeResp([]), FakeResp([])])
+            FakeResp(env([])), FakeResp(env([enr(PAT, "C", "A", "Passed")]))])
         self.assertEqual(code, 0, err)
         d = os.path.join(out_dir, day)
         self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
@@ -367,7 +467,7 @@ class Pull(Base):
         old = os.umask(0)
         self.addCleanup(os.umask, old)
         code, _, err, _ = self.run_cli("pull", "--out", out_dir, responses=[
-            FakeResp([]), FakeResp([]), FakeResp([]), FakeResp([])])
+            FakeResp(env([])), FakeResp(env([]))])
         self.assertEqual(code, 0, err)
         for sub in ("a", "a/b", "a/b/pulls"):
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.tmp.name, sub)).st_mode),
@@ -475,6 +575,44 @@ class Summary(Base):
         s, _ = self.summary(self.CAMPS + ["junk", None], rows)
         self.assertEqual(s["past_due_modules"][0]["campaign"], None)
         self.assertEqual(s["campaigns"][0]["completed"], 1)
+
+    def test_completed_status_counts_as_done(self):
+        camps = [{"campaign_id": 7, "name": "Policy Ack", "start_date": "2026-10-01T00:00:00Z",
+                  "end_date": None}]
+        enrs = [enr(PAT, "Policy Ack", "Ack", "Completed", campaign_id=7),
+                enr(SAM, "Policy Ack", "Ack", "Passed", campaign_id=7),
+                enr(SAM, "Policy Ack", "Ack2", "Completed", campaign_id=7)]
+        s, _ = self.summary(camps, enrs)
+        c = s["campaigns"][0]
+        self.assertEqual((c["people"], c["completed"], c["not_started"]), (2, 2, 0))
+        self.assertIn("Completed", knowbe4.STATUSES)
+
+    def test_same_name_campaigns_are_keyed_by_campaign_id(self):
+        camps = [{"campaign_id": 1, "name": "Annual Training", "start_date": "2025-11-01T00:00:00Z",
+                  "end_date": "2026-01-15T00:00:00Z"},
+                 {"campaign_id": 2, "name": "Annual Training", "start_date": "2026-09-01T00:00:00Z",
+                  "end_date": "2026-12-31T00:00:00Z"}]
+        enrs = [enr(PAT, "Annual Training", "A", "Passed", campaign_id=1),
+                enr(SAM, "Annual Training", "A", "Past Due", campaign_id=2),
+                enr(PAT, "Annual Training", "B", "Past Due", campaign_id=2)]
+        s, _ = self.summary(camps, enrs)
+        first, second = s["campaigns"]
+        self.assertEqual((first["people"], first["completed"], first["past_due"]), (1, 1, 0))
+        self.assertEqual((second["people"], second["completed"], second["past_due"]), (2, 0, 2))
+        self.assertEqual(len(s["past_due_modules"]), 2)
+
+    def test_enrollment_without_campaign_id_falls_back_to_name(self):
+        camps = [{"campaign_id": 1, "name": "Fall 2026", "start_date": "2026-09-01T00:00:00Z",
+                  "end_date": "2026-10-15T00:00:00Z"}]
+        s, _ = self.summary(camps, [enr(PAT, "Fall 2026", "A", "Passed")])
+        self.assertEqual(s["campaigns"][0]["completed"], 1)
+
+    def test_open_ended_old_active_campaign_is_kept(self):
+        camps = [{"name": "Always On", "start_date": "2024-01-01T00:00:00Z", "end_date": None},
+                 {"name": "Undated"}]
+        s, _ = self.summary(camps + self.CAMPS, [])
+        self.assertEqual([c["campaign"] for c in s["campaigns"]],
+                         ["Always On", "Undated", "Fall 2026"])
 
     def test_summary_missing_dir_is_exit_2(self):
         code, _, _, _ = self.run_cli("summary", os.path.join(self.tmp.name, "nope"))

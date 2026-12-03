@@ -13,6 +13,7 @@ Exit codes: 0 ok, 1 API or network error, 2 usage or credential problem.
 Run it as `python3 -I knowbe4.py ...`.
 """
 import argparse
+import http.client
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import stat
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -29,10 +31,15 @@ REGIONS = ("us", "eu", "ca", "uk", "de")
 UA = "watchtower-knowbe4/1 (read-only)"
 PER_PAGE = 500
 MAX_PAGES = 200
-PAGE_PAUSE = 0.3
+PAGE_PAUSE = 1.2  # the API allows bursts of 50 requests a minute
 MAX_ATTEMPTS = 5
 MAX_BACKOFF = 30
-STATUSES = ("Passed", "Past Due", "In Progress", "Not Started")
+STATUSES = ("Passed", "Completed", "Past Due", "In Progress", "Not Started")
+DONE = ("Passed", "Completed")
+# Extra query parameters per list endpoint. Campaigns return at most 10 rows without
+# exclude_percentages; enrollments carry campaign_id only with include_campaign_id.
+EXTRA_PARAMS = {"/v1/training/campaigns": {"exclude_percentages": "true"},
+                "/v1/training/enrollments": {"include_campaign_id": "true"}}
 
 
 class UsageError(Exception):
@@ -98,18 +105,23 @@ def retry_wait(retry_after, attempt):
     return max(0.0, min(wait, MAX_BACKOFF))
 
 
+def _opener():
+    """The only opener requests go through: it refuses redirects."""
+    return build_opener()
+
+
 def get_json(path, cred, params=None):
     """One GET against the Reporting API; retries HTTP 429 with backoff."""
     url = "https://%s.api.knowbe4.com%s" % (cred["region"], path)
     if params:
-        url += "?" + "&".join("%s=%s" % kv for kv in params.items())
-    urllib.request.install_opener(build_opener())
+        url += "?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    opener = _opener()
     for attempt in range(MAX_ATTEMPTS):
         req = urllib.request.Request(url, method="GET", headers={
             "Authorization": "Bearer " + cred["api_key"],
             "Accept": "application/json", "User-Agent": UA})
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with opener.open(req, timeout=60) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             status = e.code
@@ -121,24 +133,33 @@ def get_json(path, cred, params=None):
             raise ApiError("GET %s failed: HTTP %d" % (path, status))
         except urllib.error.URLError:
             raise ApiError("GET %s failed: network error" % path)
-        except (ValueError, OSError):
+        except (ValueError, OSError, http.client.HTTPException):
             raise ApiError("GET %s failed: unreadable response" % path)
     raise ApiError("GET %s failed: HTTP 429" % path)
 
 
 def fetch_all(path, cred):
-    """Page until an EMPTY page (a short page proves nothing: campaigns return 10 a page
-    whatever per_page says), capped at MAX_PAGES."""
+    """Follow the cursor: the first request sends cursor=true, each response is an envelope
+    {"data": [...], "pagination": {"nextCursor": ...}}. Stops when nextCursor is missing or
+    empty, or data is empty. Capped at MAX_PAGES requests (an error, nothing written)."""
     rows = []
-    for page in range(1, MAX_PAGES + 1):
-        batch = get_json(path, cred, {"page": page, "per_page": PER_PAGE})
-        if not isinstance(batch, list):
-            raise ApiError("GET %s failed: unexpected response shape" % path)
-        if not batch:
+    cursor = "true"
+    for n in range(MAX_PAGES):
+        params = {"per_page": PER_PAGE, "cursor": cursor}
+        params.update(EXTRA_PARAMS.get(path, {}))
+        resp = get_json(path, cred, params)
+        if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
+            raise ApiError("GET %s failed: unexpected response shape (no data envelope)" % path)
+        if not resp["data"]:
             return rows
-        rows.extend(batch)
+        rows.extend(resp["data"])
+        pag = resp.get("pagination")
+        cursor = pag.get("nextCursor") if isinstance(pag, dict) else None
+        if cursor is None or cursor == "":
+            return rows
+        cursor = str(cursor)
         time.sleep(PAGE_PAUSE)
-    raise ApiError("GET %s failed: still returning rows after the %d-page cap" % (path, MAX_PAGES))
+    raise ApiError("GET %s failed: still returning rows after the %d-request cap" % (path, MAX_PAGES))
 
 
 def cmd_probe(args):
@@ -245,22 +266,27 @@ def summarize(campaigns, enrollments, today, names=False):
     horizon = today - timedelta(days=365)
     campaigns = [c for c in campaigns if isinstance(c, dict)]
     enrollments = [e for e in enrollments if isinstance(e, dict)]
-    by_campaign = {}
+    by_id, by_name = {}, {}
     for e in enrollments:
-        by_campaign.setdefault(e.get("campaign_name"), []).append(e)
+        if e.get("campaign_id") is not None:
+            by_id.setdefault(e.get("campaign_id"), []).append(e)
+        else:  # no id: match by name, the only key left
+            by_name.setdefault(e.get("campaign_name"), []).append(e)
     rows = []
     for c in campaigns:
         end, start = day_of(c.get("end_date")), day_of(c.get("start_date"))
-        if (end or start or today) < horizon:
-            continue
+        if end is not None and end < horizon:
+            continue  # no end date means open-ended: never dropped
+        cid = c.get("campaign_id")
+        mine = (by_id.get(cid, []) if cid is not None else []) + by_name.get(c.get("name"), [])
         people = {}
-        for n, e in enumerate(by_campaign.get(c.get("name"), [])):
+        for n, e in enumerate(mine):
             people.setdefault(person(e, n)[0], []).append(e.get("status"))
         row = {"campaign": c.get("name"), "start": start.isoformat() if start else None,
                "end": end.isoformat() if end else None, "people": len(people),
                "completed": 0, "past_due": 0, "in_progress": 0, "not_started": 0}
         for sts in people.values():
-            if all(s == "Passed" for s in sts):
+            if all(s in DONE for s in sts):
                 row["completed"] += 1
             elif "Past Due" in sts:
                 row["past_due"] += 1
@@ -273,7 +299,7 @@ def summarize(campaigns, enrollments, today, names=False):
     for n, e in enumerate(enrollments):
         if e.get("status") != "Past Due":
             continue
-        g = groups.setdefault((e.get("campaign_name"), e.get("module_name")),
+        g = groups.setdefault((e.get("campaign_id"), e.get("campaign_name"), e.get("module_name")),
                               {"people": {}, "assigned": None})
         key, u = person(e, n)
         g["people"][key] = label(u)
@@ -281,7 +307,8 @@ def summarize(campaigns, enrollments, today, names=False):
         if d and (g["assigned"] is None or d < g["assigned"]):
             g["assigned"] = d
     past_due = []
-    for (camp, module), g in sorted(groups.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+    for (_cid, camp, module), g in sorted(groups.items(),
+                                          key=lambda kv: tuple(str(x) for x in kv[0])):
         item = {"campaign": camp, "module": module, "people": len(g["people"]),
                 "assigned": g["assigned"].isoformat() if g["assigned"] else None,
                 "days_since_assigned": (today - g["assigned"]).days if g["assigned"] else None}
