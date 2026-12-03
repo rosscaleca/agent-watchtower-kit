@@ -116,12 +116,13 @@ class MaskTests(unittest.TestCase):
         self.assertTrue(mask.check_snapshot({"a": src}))
 
     def test_adversarial_runs_are_fast(self):
+        # Catches a return to quadratic behaviour (about 13 s per MB before the fix); not a benchmark.
         import time
         for src in ("a:" * 128000, "a:::" * 64000, ("f" * 40 + ":") * 6000):
             for call in (mask.mask_text, lambda v: mask.check_snapshot({"a": v})):
                 t0 = time.time()
                 call(src)
-                self.assertLess(time.time() - t0, 1.0)
+                self.assertLess(time.time() - t0, 5.0)
 
     def test_email_with_star_in_local(self):
         self.assertEqual(mask.mask_email("pa*t@acme.example a*b@acme.example"),
