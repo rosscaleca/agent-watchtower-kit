@@ -103,6 +103,37 @@ class MaskTests(unittest.TestCase):
         self.assertTrue(mask.check_snapshot({"a": "Jos\u00e9@acme.example"}))
         self.assertEqual(mask.check_snapshot({"a": "p***@acme.example 2001:db8:x::"}), [])
 
+    def test_ipv6_glued_to_long_hex_run(self):
+        src = "f" * 210 + ":2001:db8::1"
+        self.assertIn("2001:db8::1", mask.find_ips(src)[0])
+        self.assertNotIn("2001:db8::1", mask.mask_text(src))
+        self.assertTrue(mask.check_snapshot({"a": src}))
+
+    def test_ipv6_in_middle_of_long_run(self):
+        src = "f" * 150 + ":2001:db8::1:" + "f" * 130
+        self.assertTrue(mask.find_ips(src))
+        self.assertNotIn("2001:db8", mask.mask_ip(src))
+        self.assertTrue(mask.check_snapshot({"a": src}))
+
+    def test_adversarial_runs_are_fast(self):
+        import time
+        for src in ("a:" * 128000, "a:::" * 64000, ("f" * 40 + ":") * 6000):
+            for call in (mask.mask_text, lambda v: mask.check_snapshot({"a": v})):
+                t0 = time.time()
+                call(src)
+                self.assertLess(time.time() - t0, 1.0)
+
+    def test_email_with_star_in_local(self):
+        self.assertEqual(mask.mask_email("pa*t@acme.example a*b@acme.example"),
+                         "p***@acme.example a***@acme.example")
+        self.assertEqual(mask.find_emails("pa*t@acme.example"), ["pa*t@acme.example"])
+        self.assertTrue(mask.check_snapshot({"a": "pa*t@acme.example"}))
+        self.assertEqual(mask.mask_email("p***@acme.example"), "p***@acme.example")
+
+    def test_check_snapshot_every_at_sign(self):
+        self.assertTrue(mask.check_snapshot({"a": "x@y,pat@acme.example"}))
+        self.assertTrue(mask.check_snapshot({"a": "p***@y.example,pat@acme.example"}))
+
 
 if __name__ == "__main__":
     unittest.main()

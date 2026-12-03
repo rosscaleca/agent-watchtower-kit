@@ -2,18 +2,22 @@
 
 Stdlib only. ``find_ips`` and ``find_emails`` are also what the notice leak check reuses.
 """
+import bisect
 import ipaddress
 import json
 import re
 
 _NOT_ADDR = r'\s@"<>(),;:'
 _EMAIL = re.compile(
-    r'(?<![^%s])[^%s*]+@(?:[^%s.]+\.)+[^%s.]+' % ((_NOT_ADDR,) * 4))
+    r'(?<![^%s])[^%s]+@(?:[^%s.]+\.)+[^%s.]+' % ((_NOT_ADDR,) * 4))
 # The lookbehind and lookahead keep a version string such as 10.0.1.2.3 from reading as an IP.
 _IPV4 = re.compile(r"(?<!\w)(?<!\d\.)\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d)(?![A-Za-z_])")
 _IPV4_BROAD = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
 _V6_RUN = re.compile(r"[0-9A-Fa-f:.]+")
-_V6_MAX_RUN = 200
+_V6_MAX_TEXT = 45  # the longest textual IPv6 address
+_V6_LEAK = re.compile(
+    r"[0-9A-Fa-f]::|::[0-9A-Fa-f]|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}")
+_SPLIT = re.compile(r'[\s,;:<>()"\[\]]+')
 _NUMBER = re.compile(r"\d+")
 
 
@@ -24,29 +28,58 @@ def _valid(candidate: str):
         return None
 
 
+def _is_masked_local(local: str) -> bool:
+    return len(local) == 4 and local.endswith("***")
+
+
 def _ipv6_spans(s: str) -> list:
-    """(start, end, address) for each valid IPv6 address, found inside runs of hex, colon and dot."""
+    """(start, end, address) for each valid IPv6 address, found inside runs of hex, colon and dot.
+
+    Candidates start and end only at group boundaries (or within 4 characters of one, so an address
+    glued to a longer hex run is still found) and never exceed 45 characters, so the scan is linear.
+    """
     spans = []
     for run in _V6_RUN.finditer(s):
         text, base = run.group(), run.start()
-        if ":" not in text or len(text) > _V6_MAX_RUN:
+        if ":" not in text:
             continue
-        i = 0
-        while i < len(text):
-            found = None
-            if text[i] != ":" or text.startswith("::", i):
-                for j in range(len(text), i + 1, -1):
-                    cand = text[i:j]
-                    if ":" in cand and any(c not in ":." for c in cand):
-                        addr = _valid(cand)
-                        if addr is not None and addr.version == 6:
-                            found = (base + i, base + j, addr)
-                            break
-            if found:
-                spans.append(found)
-                i = found[1] - base
-            else:
-                i += 1
+        starts, ends = set(), set()
+        for g in re.finditer(r"[0-9A-Fa-f.]+", text):
+            gs, ge = g.span()
+            starts.add(gs)
+            starts.update(range(max(gs, ge - 4), ge))
+            ends.add(ge)
+            ends.update(range(gs + 1, min(ge, gs + 4) + 1))
+            if text[ge - 1] == ".":
+                ends.add(ge - 1)
+            for k in (1, 2):
+                if text[ge:ge + k] == ":" * k:
+                    ends.add(ge + k)
+        for m in re.finditer(r"::", text):
+            starts.add(m.start())
+            ends.add(m.end())
+        order = sorted(ends)
+        pos = 0
+        for i in sorted(starts):
+            if i < pos:
+                continue
+            best = None
+            for n in range(bisect.bisect_left(order, i + 2), len(order)):
+                j = order[n]
+                if j - i > _V6_MAX_TEXT:
+                    break
+                cand = text[i:j]
+                colons = cand.count(":")
+                if colons > 7 or cand.count("::") > 1:
+                    break
+                if ("::" not in cand and colons < 6) or not any(c not in ":." for c in cand):
+                    continue
+                addr = _valid(cand)
+                if addr is not None and addr.version == 6:
+                    best = (base + i, base + j, addr)
+            if best:
+                spans.append(best)
+                pos = best[1] - base
     return spans
 
 
@@ -66,12 +99,15 @@ def find_ips(s: str) -> list:
 
 def find_emails(s: str) -> list:
     """Every email address in ``s``, in order. Already-masked ones (``p***@``) do not match."""
-    return _EMAIL.findall(s)
+    return [m.group() for m in _EMAIL.finditer(s) if not _is_masked_local(m.group().partition("@")[0])]
 
 
 def mask_email(s: str) -> str:
     """``pat@acme.example`` -> ``p***@acme.example``."""
-    return _EMAIL.sub(lambda m: m.group()[0] + "***" + m.group()[m.group().index("@"):], s)
+    def one(m):
+        local, at, rest = m.group().partition("@")
+        return m.group() if _is_masked_local(local) else local[0] + "***" + at + rest
+    return _EMAIL.sub(one, s)
 
 
 def mask_ip(s: str) -> str:
@@ -108,16 +144,19 @@ def snapshot_meta(generated_at: str, sources: list) -> dict:
 
 
 def _leaks(text: str) -> list:
-    """Kinds of leak in ``text``. Deliberately broader than the maskers so they share no blind spot:
-    any IPv4-shaped substring, any valid IPv6, any token shaped like an unmasked email."""
+    """Kinds of leak in ``text``. Deliberately broader than the maskers, with its own heuristics, so
+    they share no blind spot: any IPv4 shape, any IPv6 shape (valid or not), any unmasked email shape."""
     kinds = []
-    if _IPV4_BROAD.search(text) or _ipv6_spans(text):
+    if _IPV4_BROAD.search(text) or _V6_LEAK.search(text) or _ipv6_spans(text):
         kinds.append("raw IP")
-    for tok in text.split():
-        local, at, rest = tok.partition("@")
-        dot = rest.find(".")
-        if at and local and 0 < dot < len(rest) - 1 and not local.endswith("***"):
-            kinds.append("raw email")
+    for part in _SPLIT.split(text):
+        segs = part.split("@")
+        for k in range(1, len(segs)):
+            local, rest = segs[k - 1], segs[k]
+            if local and 0 < rest.find(".") < len(rest) - 1 and not _is_masked_local(local):
+                kinds.append("raw email")
+                break
+        if "raw email" in kinds:
             break
     return kinds
 
