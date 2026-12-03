@@ -48,6 +48,33 @@
         "reemit_hours": 24,
         "pair_days": 14
       },
+      "advisories": {
+        "_comment": "Wakes on a vulnerability newly published, or newly known exploited, in this profile's declared stack. Public feeds, read hourly by one daemon for every profile: CISA KEV (matched by `vendors`, a case-insensitive glob on vendorProject or product; by `keywords`; and by the packages GitHub lists for the CVE), GitHub's reviewed advisories via gh (matched by `ecosystems`: ecosystem -> package globs, e.g. maven group:artifact), and NVD (only when `keywords` is set: the vendor/product of a CPE NVD marks vulnerable, else a whole word of the description). FIRST EPSS is added to every line. `min_severity` (default low) drops ghsa/nvd lines below it unless the CVE is in KEV or its EPSS is at least `epss_min`; KEV lines are never severity-filtered and `kev_alert: false` turns them off. The first look at each feed announces nothing. See docs/systems/advisories.md.",
+        "vendors": [
+          "Microsoft",
+          "Apple",
+          "Zoom"
+        ],
+        "ecosystems": {
+          "composer": [
+            "laravel/framework",
+            "symfony/*"
+          ],
+          "maven": [
+            "org.springframework*",
+            "com.fasterxml.jackson*",
+            "org.apache.logging.log4j:*"
+          ]
+        },
+        "keywords": [
+          "php",
+          "openjdk",
+          "tomcat"
+        ],
+        "min_severity": "high",
+        "kev_alert": true,
+        "epss_min": 0.1
+      },
       "schedule": {
         "_comment": "Machine-local times; at-most-once per day per name, catch-up on resume. What a named wake MEANS is the session playbook's business.",
         "entries": [
@@ -83,5 +110,9 @@
     "_comment": "Meta-watcher thresholds: a configured source whose state watermark is older than stale_minutes gets an error: line in the affected profile's watchdog log. renotify_minutes also controls standing checkout-behind/diverged and stale fetch-bound reminders; all are re-notified at most once per window.",
     "stale_minutes": 10,
     "renotify_minutes": 60
+  },
+  "advisories": {
+    "_comment": "Optional, for the whole advisories daemon: an NVD API key (https://nvd.nist.gov/developers/request-an-api-key) raises NVD's rate limit from 5 to 50 requests per 30 seconds. PASTE-KEY-HERE means no key, which works, more slowly (one NVD request every 6 seconds). Read into a request header only, never printed.",
+    "nvd_api_key": "PASTE-KEY-HERE"
   }
 }

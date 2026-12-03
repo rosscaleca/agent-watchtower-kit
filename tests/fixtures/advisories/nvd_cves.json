@@ -1,0 +1,393 @@
+{
+  "resultsPerPage": 8,
+  "startIndex": 0,
+  "totalResults": 8,
+  "format": "NVD_CVE",
+  "version": "2.0",
+  "timestamp": "2026-09-29T13:00:00.000",
+  "vulnerabilities": [
+    {
+      "cve": {
+        "id": "CVE-2026-43000",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-09-29T11:00:00.000",
+        "lastModified": "2026-09-29T11:00:00.000",
+        "vulnStatus": "Analyzed",
+        "cveTags": [],
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "In PHP before 8.3.98 a crafted phar archive crashes the parser."
+          },
+          {
+            "lang": "es",
+            "value": "Texto de ejemplo."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "cna@example.org",
+              "type": "Secondary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 8.1,
+                "baseSeverity": "HIGH"
+              },
+              "exploitabilityScore": 3.9,
+              "impactScore": 5.9
+            }
+          ]
+        },
+        "weaknesses": [],
+        "references": [
+          {
+            "url": "https://example.org/CVE-2026-43000",
+            "source": "cna@example.org"
+          }
+        ],
+        "configurations": [
+          {
+            "nodes": [
+              {
+                "operator": "OR",
+                "negate": false,
+                "cpeMatch": [
+                  {
+                    "vulnerable": true,
+                    "criteria": "cpe:2.3:a:php:php:*:*:*:*:*:*:*:*",
+                    "versionEndExcluding": "9.9.9",
+                    "matchCriteriaId": "00000000-0000-0000-0000-000000000000"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-43001",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-09-29T12:10:00.000",
+        "lastModified": "2026-09-29T12:10:00.000",
+        "vulnStatus": "Analyzed",
+        "cveTags": [],
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "In PHP 8.3 before 8.3.99 the filter extension mishandles a crafted URL."
+          },
+          {
+            "lang": "es",
+            "value": "Texto de ejemplo."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "cna@example.org",
+              "type": "Secondary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 8.1,
+                "baseSeverity": "HIGH"
+              },
+              "exploitabilityScore": 3.9,
+              "impactScore": 5.9
+            }
+          ]
+        },
+        "weaknesses": [],
+        "references": [
+          {
+            "url": "https://example.org/CVE-2026-43001",
+            "source": "cna@example.org"
+          }
+        ],
+        "configurations": [
+          {
+            "nodes": [
+              {
+                "operator": "OR",
+                "negate": false,
+                "cpeMatch": [
+                  {
+                    "vulnerable": true,
+                    "criteria": "cpe:2.3:a:php:php:*:*:*:*:*:*:*:*",
+                    "versionEndExcluding": "9.9.9",
+                    "matchCriteriaId": "00000000-0000-0000-0000-000000000000"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-43002",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-09-29T12:15:00.000",
+        "lastModified": "2026-09-29T12:15:00.000",
+        "vulnStatus": "Awaiting Analysis",
+        "cveTags": [],
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Apache Tomcat mishandles chunked trailers, allowing request smuggling."
+          },
+          {
+            "lang": "es",
+            "value": "Texto de ejemplo."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "cna@example.org",
+              "type": "Secondary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 8.1,
+                "baseSeverity": "HIGH"
+              },
+              "exploitabilityScore": 3.9,
+              "impactScore": 5.9
+            }
+          ]
+        },
+        "weaknesses": [],
+        "references": [
+          {
+            "url": "https://example.org/CVE-2026-43002",
+            "source": "cna@example.org"
+          }
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-43003",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-09-29T12:16:00.000",
+        "lastModified": "2026-09-29T12:16:00.000",
+        "vulnStatus": "Analyzed",
+        "cveTags": [],
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "In JetBrains IntelliJ IDEA command injection was possible via Tomcat run configurations."
+          },
+          {
+            "lang": "es",
+            "value": "Texto de ejemplo."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "cna@example.org",
+              "type": "Secondary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 8.1,
+                "baseSeverity": "HIGH"
+              },
+              "exploitabilityScore": 3.9,
+              "impactScore": 5.9
+            }
+          ]
+        },
+        "weaknesses": [],
+        "references": [
+          {
+            "url": "https://example.org/CVE-2026-43003",
+            "source": "cna@example.org"
+          }
+        ],
+        "configurations": [
+          {
+            "nodes": [
+              {
+                "operator": "OR",
+                "negate": false,
+                "cpeMatch": [
+                  {
+                    "vulnerable": true,
+                    "criteria": "cpe:2.3:a:jetbrains:intellij_idea:*:*:*:*:*:*:*:*",
+                    "versionEndExcluding": "9.9.9",
+                    "matchCriteriaId": "00000000-0000-0000-0000-000000000000"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-43004",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-09-29T12:17:00.000",
+        "lastModified": "2026-09-29T12:17:00.000",
+        "vulnStatus": "Rejected",
+        "cveTags": [],
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Rejected reason: this candidate was withdrawn by its CNA. It mentioned PHP."
+          },
+          {
+            "lang": "es",
+            "value": "Texto de ejemplo."
+          }
+        ],
+        "metrics": {},
+        "weaknesses": [],
+        "references": [
+          {
+            "url": "https://example.org/CVE-2026-43004",
+            "source": "cna@example.org"
+          }
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-42001",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-09-29T12:18:00.000",
+        "lastModified": "2026-09-29T12:18:00.000",
+        "vulnStatus": "Awaiting Analysis",
+        "cveTags": [],
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "The Laravel framework for PHP allows a mass assignment bypass in Eloquent."
+          },
+          {
+            "lang": "es",
+            "value": "Texto de ejemplo."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "cna@example.org",
+              "type": "Secondary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 8.1,
+                "baseSeverity": "HIGH"
+              },
+              "exploitabilityScore": 3.9,
+              "impactScore": 5.9
+            }
+          ]
+        },
+        "weaknesses": [],
+        "references": [
+          {
+            "url": "https://example.org/CVE-2026-42001",
+            "source": "cna@example.org"
+          }
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-43006",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-09-29T12:19:00.000",
+        "lastModified": "2026-09-29T12:19:00.000",
+        "vulnStatus": "Awaiting Analysis",
+        "cveTags": [],
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "OpenJDK's JAR verifier accepts an unsigned entry in a signed archive."
+          },
+          {
+            "lang": "es",
+            "value": "Texto de ejemplo."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "cna@example.org",
+              "type": "Secondary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 3.1,
+                "baseSeverity": "LOW"
+              },
+              "exploitabilityScore": 3.9,
+              "impactScore": 5.9
+            }
+          ]
+        },
+        "weaknesses": [],
+        "references": [
+          {
+            "url": "https://example.org/CVE-2026-43006",
+            "source": "cna@example.org"
+          }
+        ]
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2026-43007",
+        "sourceIdentifier": "cna@example.org",
+        "published": "2026-09-29T12:20:00.000",
+        "lastModified": "2026-09-29T12:20:00.000",
+        "vulnStatus": "Awaiting Analysis",
+        "cveTags": [],
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "phpMyAdmin allows stored XSS through a crafted table comment."
+          },
+          {
+            "lang": "es",
+            "value": "Texto de ejemplo."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "cna@example.org",
+              "type": "Secondary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 8.1,
+                "baseSeverity": "HIGH"
+              },
+              "exploitabilityScore": 3.9,
+              "impactScore": 5.9
+            }
+          ]
+        },
+        "weaknesses": [],
+        "references": [
+          {
+            "url": "https://example.org/CVE-2026-43007",
+            "source": "cna@example.org"
+          }
+        ]
+      }
+    }
+  ]
+}

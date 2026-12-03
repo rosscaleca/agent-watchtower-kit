@@ -1,10 +1,10 @@
 # Agent Watchtower
 
-Watchtower lets a long-running Claude Code session react to the outside world. When a PR is opened or reviewed, a ticket changes, a build fails, mail arrives, or a scheduled time comes round, the session is woken with a one-line event. It then reads the real thing and acts on it.
+Watchtower lets a long-running Claude Code session react to the outside world. When a PR is opened or reviewed, a ticket changes, a build fails, mail arrives, a vulnerability is published or exploited in the client's stack, or a scheduled time comes round, the session is woken with a one-line event. It then reads the real thing and acts on it.
 
 It is built from three plain pieces:
 
-- **Daemons:** small Python pollers run by macOS `launchd`, one per source. Each polls every 60 seconds and writes events to log files, one log per *profile* (a client or project context).
+- **Daemons:** small Python pollers run by macOS `launchd`, one per source. Each polls every 60 seconds (the public vulnerability feeds hourly) and writes events to log files, one log per *profile* (a client or project context).
 - **A session-side watch:** a Claude Code `Monitor` that tails the session's own profile logs, so each new event line wakes the session.
 - **A `Stop` hook:** it refuses to let a turn end while a delivered event has not been handled, so nothing is seen and then forgotten.
 
@@ -25,6 +25,7 @@ flowchart LR
         S3["Jira"]
         S4["Inbox (agent mail)"]
         S5["Clock (schedule)"]
+        S6["Advisories (KEV, GitHub, NVD)"]
     end
 
     D["One daemon per source<br/>polls every 60 s<br/>serves every profile"]
@@ -43,6 +44,10 @@ flowchart LR
     S -->|"reads the PR, ticket<br/>or thread itself,<br/>then acts"| SRC
 ```
 
+One source watches the world for the client's *stack* rather than its work:
+
+- **`advisories`** reads public vulnerability feeds hourly (CISA's Known Exploited Vulnerabilities catalog, GitHub's reviewed advisories, NVD, with FIRST's EPSS score added) and wakes a profile only when a newly published or newly exploited vulnerability matches what that profile declares it runs: vendors, package ecosystems and globs, product keywords. See [docs/systems/advisories.md](docs/systems/advisories.md).
+
 Three sources watch the daemons and the work rather than the outside world:
 
 - **`stalled`** reports what has *stopped* moving: an approved PR nobody merged, or a ticket idle in Review or In Progress. Finished-but-waiting work emits no events, so without this it would drop out of sight.
@@ -55,6 +60,7 @@ A wake line is a **signal, never a fact to act on unverified**. It carries ids, 
 type=pr_opened  repo=acme/app #410 by=bob | Add retry to the sync job ts=2026-08-06T22:10:11Z
 type=review     repo=acme/app #404 id=123456789 by=bob APPROVED | <body> ts=…
 type=stalled    kind=jira issue=ACME-1097 "In Progress" assignee="Bob" idle=3d | <summary> ts=…
+type=advisory   src=kev id=CVE-2026-41001 vendor="Microsoft" product="Windows" exploited=yes … epss=0.94 match=vendor | <name> ts=…
 error: watchdog: github stale — watermark 14m old
 ```
 
@@ -83,24 +89,24 @@ The hook blocks turn-end at most once per event, and it fails open: any error in
 
 | Path | What it is |
 |---|---|
-| `daemons/` | One poller per source: `github_wake.py`, `bitbucket_wake.py`, `jira_wake.py`, `inbox_wake.py`, `schedule_wake.py`, `stalled_wake.py`, `watchdog_wake.py`, plus shared helpers |
+| `daemons/` | One poller per source: `github_wake.py`, `bitbucket_wake.py`, `jira_wake.py`, `inbox_wake.py`, `schedule_wake.py`, `stalled_wake.py`, `advisories_wake.py`, `watchdog_wake.py`, plus shared helpers |
 | `hooks/` | The Claude Code `Stop` hook (`stop_drain.py`) and the helpers behind `just acted` and `just session-roots` |
 | `skill/` | Claude Code skills: `wake-watchers` (arm a session's watch for a profile), `client-intake` (turn client email into tickets safely), `pm-launch` (start the coordinator sessions) |
 | `templates/pm-project/` | A starting directory for a per-client coordinator ("PM") session: its `CLAUDE.md` and context files |
 | `launchd/` | The plist template `just install` fills in for each source |
-| `docs/` | The [PM charter](docs/pm-charter.md), the [worker conventions](docs/worker-conventions.md), the [rules for agents' email](docs/agent-email.md), [setting up the agent's own Jira account](docs/atlassian-service-account.md), and the detailed [reference](docs/reference.md) |
+| `docs/` | The [PM charter](docs/pm-charter.md), the [worker conventions](docs/worker-conventions.md), the [rules for agents' email](docs/agent-email.md), [setting up the agent's own Jira account](docs/atlassian-service-account.md), [vulnerability advisories](docs/systems/advisories.md), and the detailed [reference](docs/reference.md) |
 | `config.example.json` | An example profile configuration |
 | `tests/` | The unit tests, run under an audit that fails if any test touches the live state or logs |
 
 ## Setting it up (macOS)
 
-1. **Prerequisites:** Python 3 (`/usr/bin/python3`, from the Xcode Command Line Tools), [`just`](https://github.com/casey/just), and, for the sources you want, an authenticated `gh` (GitHub) and `bkt` (Bitbucket). Jira and the Inbox API take tokens in the config file instead.
+1. **Prerequisites:** Python 3 (`/usr/bin/python3`, from the Xcode Command Line Tools), [`just`](https://github.com/casey/just), and, for the sources you want, an authenticated `gh` (GitHub, and the GitHub advisories the `advisories` source reads) and `bkt` (Bitbucket). Jira and the Inbox API take tokens in the config file instead; the other advisory feeds are public, with an optional NVD key.
 2. **Install the daemons** from the checkout. Do this in a shell where `gh` and `bkt` resolve, because that shell's `PATH` is what the daemons get:
    ```sh
    just install          # all sources; or: just install github
    just test             # the unit tests, under the live-write audit
    ```
-3. **Configure profiles** in `~/.config/watchtower/config.json`, which is seeded from `config.example.json` and kept `chmod 600`. For each profile, list the repos, Jira projects and inboxes it watches, and your own identities in the `suppress_*` lists so your own actions don't wake you. The file is re-read every cycle, so no restart is needed.
+3. **Configure profiles** in `~/.config/watchtower/config.json`, which is seeded from `config.example.json` and kept `chmod 600`. For each profile, list the repos, Jira projects and inboxes it watches, the stack whose advisories it wants (`advisories`), and your own identities in the `suppress_*` lists so your own actions don't wake you. The file is re-read every cycle, so no restart is needed.
 4. **Link the skills** into Claude Code:
    ```sh
    for s in wake-watchers client-intake pm-launch; do ln -sfn "$PWD/skill/$s" ~/.claude/skills/$s; done
@@ -126,6 +132,7 @@ The hook blocks turn-end at most once per event, and it fails open: any error in
 - [docs/worker-conventions.md](docs/worker-conventions.md): the same contract from the worker sessions' side.
 - [docs/agent-email.md](docs/agent-email.md): the rules every agent follows for its own mail: sending only as itself, whose word a mail carries, draft-show-send, and safe resends.
 - [docs/atlassian-service-account.md](docs/atlassian-service-account.md): giving the agent its own Jira identity and token.
+- [docs/systems/advisories.md](docs/systems/advisories.md): the vulnerability-advisory source: what it reads, how a profile declares its stack, and how a session should act on a match.
 
 ## License
 

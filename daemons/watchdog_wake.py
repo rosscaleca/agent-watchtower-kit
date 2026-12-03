@@ -85,7 +85,8 @@ DEFAULT_RENOTIFY_MIN = 60
 STARTUP_GRACE_SECS = 300
 
 # source -> (config key on the profile, config subkey whose emptiness means
-# "not configured", credential key whose placeholder parks the profile)
+# "not configured" — or a tuple of subkeys, any one of which configures it —,
+# credential key whose placeholder parks the profile)
 SOURCES = {
     "github": ("github", "repos", None),
     "jira": ("jira", "projects", "api_token"),
@@ -93,6 +94,9 @@ SOURCES = {
     "inbox": ("inbox", "inboxes", "api_key"),
     "schedule": ("schedule", "entries", None),
     "stalled": ("stalled", "days", None),
+    # Hourly feed reads, but the daemon touches its state file every 5 minutes between them,
+    # so the same stale threshold applies. Public feeds: nothing parks it.
+    "advisories": ("advisories", ("vendors", "ecosystems", "keywords"), None),
 }
 PLACEHOLDERS = ("PASTE-TOKEN-HERE", "PASTE-KEY-HERE", "", None)
 #: The daemons the fleet report covers. Deliberately NOT `SOURCES`: that is
@@ -155,7 +159,8 @@ def classify(profile, source, cfg_block, labels, stale_secs, now):
     """Return (status, detail) where status in {ok, parked, missing, stale, dead}."""
     key, required, cred = SOURCES[source]
     block = (cfg_block or {}).get(key)
-    if not block or not block.get(required):
+    keys = required if isinstance(required, tuple) else (required,)
+    if not block or not any(block.get(k) for k in keys):
         return "unconfigured", ""
     if cred and not _has_credential(source, block, cred):
         return "parked", "%s is a placeholder" % cred

@@ -1,0 +1,588 @@
+[
+  {
+    "ghsa_id": "GHSA-lv01-aaaa-0001",
+    "cve_id": "CVE-2026-42001",
+    "url": "https://api.github.com/advisories/GHSA-lv01-aaaa-0001",
+    "html_url": "https://github.com/advisories/GHSA-lv01-aaaa-0001",
+    "summary": "Laravel Framework has a mass assignment bypass in Eloquent",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "high",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-lv01-aaaa-0001",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2026-42001",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-lv01-aaaa-0001"
+    ],
+    "published_at": "2026-09-29T12:20:00Z",
+    "updated_at": "2026-09-29T12:21:00Z",
+    "github_reviewed_at": "2026-09-29T12:20:00Z",
+    "nvd_published_at": null,
+    "withdrawn_at": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "composer",
+          "name": "laravel/framework"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": {
+      "percentage": 0.004,
+      "percentile": 0.31
+    }
+  },
+  {
+    "ghsa_id": "GHSA-sf02-aaaa-0002",
+    "cve_id": "CVE-2026-42002",
+    "url": "https://api.github.com/advisories/GHSA-sf02-aaaa-0002",
+    "html_url": "https://github.com/advisories/GHSA-sf02-aaaa-0002",
+    "summary": "Symfony HttpFoundation trusts a spoofed X-Forwarded-Prefix",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "low",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-sf02-aaaa-0002",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2026-42002",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-sf02-aaaa-0002"
+    ],
+    "published_at": "2026-09-29T12:25:00Z",
+    "updated_at": "2026-09-29T12:26:00Z",
+    "github_reviewed_at": "2026-09-29T12:25:00Z",
+    "nvd_published_at": null,
+    "withdrawn_at": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "composer",
+          "name": "symfony/http-foundation"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": null
+  },
+  {
+    "ghsa_id": "GHSA-sf03-aaaa-0003",
+    "cve_id": "CVE-2026-42003",
+    "url": "https://api.github.com/advisories/GHSA-sf03-aaaa-0003",
+    "html_url": "https://github.com/advisories/GHSA-sf03-aaaa-0003",
+    "summary": "Symfony Yaml parser recursion limit can be exceeded",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "medium",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-sf03-aaaa-0003",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2026-42003",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-sf03-aaaa-0003"
+    ],
+    "published_at": "2026-09-29T12:27:00Z",
+    "updated_at": "2026-09-29T12:28:00Z",
+    "github_reviewed_at": "2026-09-29T12:27:00Z",
+    "nvd_published_at": null,
+    "withdrawn_at": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "composer",
+          "name": "symfony/yaml"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": null
+  },
+  {
+    "ghsa_id": "GHSA-un04-aaaa-0004",
+    "cve_id": "CVE-2026-42004",
+    "url": "https://api.github.com/advisories/GHSA-un04-aaaa-0004",
+    "html_url": "https://github.com/advisories/GHSA-un04-aaaa-0004",
+    "summary": "A package no profile declares",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "high",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-un04-aaaa-0004",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2026-42004",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-un04-aaaa-0004"
+    ],
+    "published_at": "2026-09-29T12:29:00Z",
+    "updated_at": "2026-09-29T12:29:30Z",
+    "github_reviewed_at": "2026-09-29T12:29:00Z",
+    "nvd_published_at": null,
+    "withdrawn_at": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "composer",
+          "name": "acme/unrelated"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": null
+  },
+  {
+    "ghsa_id": "GHSA-sp05-aaaa-0005",
+    "cve_id": "CVE-2026-41003",
+    "url": "https://api.github.com/advisories/GHSA-sp05-aaaa-0005",
+    "html_url": "https://github.com/advisories/GHSA-sp05-aaaa-0005",
+    "summary": "Spring Framework remote code execution through data binding",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "critical",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-sp05-aaaa-0005",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2026-41003",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-sp05-aaaa-0005"
+    ],
+    "published_at": "2026-09-29T12:30:00Z",
+    "updated_at": "2026-09-29T12:31:00Z",
+    "github_reviewed_at": "2026-09-29T12:30:00Z",
+    "nvd_published_at": null,
+    "withdrawn_at": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "maven",
+          "name": "org.springframework:spring-webmvc"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": null
+  },
+  {
+    "ghsa_id": "GHSA-jk06-aaaa-0006",
+    "cve_id": "CVE-2026-42006",
+    "url": "https://api.github.com/advisories/GHSA-jk06-aaaa-0006",
+    "html_url": "https://github.com/advisories/GHSA-jk06-aaaa-0006",
+    "summary": "jackson-databind polymorphic typing gadget",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "high",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-jk06-aaaa-0006",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2026-42006",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-jk06-aaaa-0006"
+    ],
+    "published_at": "2026-08-15T09:00:00Z",
+    "updated_at": "2026-09-29T12:36:00Z",
+    "github_reviewed_at": "2026-09-29T12:35:00Z",
+    "nvd_published_at": null,
+    "withdrawn_at": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "maven",
+          "name": "com.fasterxml.jackson.core:jackson-databind"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": {
+      "percentage": 0.07,
+      "percentile": 0.9
+    }
+  },
+  {
+    "ghsa_id": "GHSA-lg07-aaaa-0007",
+    "cve_id": "CVE-2021-44228",
+    "url": "https://api.github.com/advisories/GHSA-lg07-aaaa-0007",
+    "html_url": "https://github.com/advisories/GHSA-lg07-aaaa-0007",
+    "summary": "Remote code injection in Log4j",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "critical",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-lg07-aaaa-0007",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2021-44228",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-lg07-aaaa-0007"
+    ],
+    "published_at": "2021-12-10T00:40:56Z",
+    "updated_at": "2026-09-29T12:40:00Z",
+    "github_reviewed_at": "2021-12-10T00:40:56Z",
+    "nvd_published_at": null,
+    "withdrawn_at": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "maven",
+          "name": "org.apache.logging.log4j:log4j-core"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": null
+  },
+  {
+    "ghsa_id": "GHSA-wd08-aaaa-0008",
+    "cve_id": "CVE-2026-42008",
+    "url": "https://api.github.com/advisories/GHSA-wd08-aaaa-0008",
+    "html_url": "https://github.com/advisories/GHSA-wd08-aaaa-0008",
+    "summary": "Withdrawn: duplicate of another advisory",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "high",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-wd08-aaaa-0008",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2026-42008",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-wd08-aaaa-0008"
+    ],
+    "published_at": "2026-09-29T12:41:00Z",
+    "updated_at": "2026-09-29T12:42:00Z",
+    "github_reviewed_at": "2026-09-29T12:41:00Z",
+    "nvd_published_at": null,
+    "withdrawn_at": "2026-09-29T12:42:00Z",
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "composer",
+          "name": "laravel/framework"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": null
+  },
+  {
+    "ghsa_id": "GHSA-bs09-aaaa-0009",
+    "cve_id": "CVE-2026-42009",
+    "url": "https://api.github.com/advisories/GHSA-bs09-aaaa-0009",
+    "html_url": "https://github.com/advisories/GHSA-bs09-aaaa-0009",
+    "summary": "Published before the first look",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "high",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-bs09-aaaa-0009",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2026-42009",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-bs09-aaaa-0009"
+    ],
+    "published_at": "2026-09-29T11:30:00Z",
+    "updated_at": "2026-09-29T11:31:00Z",
+    "github_reviewed_at": "2026-09-29T11:30:00Z",
+    "nvd_published_at": null,
+    "withdrawn_at": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "composer",
+          "name": "laravel/framework"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": null
+  },
+  {
+    "ghsa_id": "GHSA-np10-aaaa-0010",
+    "cve_id": "CVE-2026-42010",
+    "url": "https://api.github.com/advisories/GHSA-np10-aaaa-0010",
+    "html_url": "https://github.com/advisories/GHSA-np10-aaaa-0010",
+    "summary": "Prototype pollution in lodash",
+    "description": "### Impact\n\nSynthetic fixture advisory for the advisories daemon tests.\n",
+    "type": "reviewed",
+    "severity": "high",
+    "repository_advisory_url": null,
+    "source_code_location": "",
+    "identifiers": [
+      {
+        "value": "GHSA-np10-aaaa-0010",
+        "type": "GHSA"
+      },
+      {
+        "value": "CVE-2026-42010",
+        "type": "CVE"
+      }
+    ],
+    "references": [
+      "https://github.com/advisories/GHSA-np10-aaaa-0010"
+    ],
+    "published_at": "2026-09-29T12:45:00Z",
+    "updated_at": "2026-09-29T12:46:00Z",
+    "github_reviewed_at": "2026-09-29T12:45:00Z",
+    "nvd_published_at": null,
+    "withdrawn_at": null,
+    "vulnerabilities": [
+      {
+        "package": {
+          "ecosystem": "npm",
+          "name": "lodash"
+        },
+        "vulnerable_version_range": "< 9.9.9",
+        "first_patched_version": "9.9.9",
+        "vulnerable_functions": []
+      }
+    ],
+    "cvss_severities": {
+      "cvss_v3": {
+        "vector_string": null,
+        "score": null
+      },
+      "cvss_v4": {
+        "vector_string": null,
+        "score": null
+      }
+    },
+    "cwes": [],
+    "credits": [],
+    "cvss": {
+      "vector_string": null,
+      "score": null
+    },
+    "epss": null
+  }
+]
