@@ -1,0 +1,10 @@
+{
+  "_comment": "Copy to <seat>/state/breakglass.json. users: break-glass UPNs; any sign-in attempt on them is Critical. groups: display names of groups whose membership changes are Critical (for example the conditional-access exclusion group). Matching is case-insensitive.",
+  "users": [
+    "breakglass1@<tenant>.onmicrosoft.com",
+    "breakglass2@<tenant>.onmicrosoft.com"
+  ],
+  "groups": [
+    "<break-glass CA exclusion group>"
+  ]
+}
