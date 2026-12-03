@@ -142,23 +142,22 @@ outbound-guard config:
     esac
     echo 'Add to ~/.claude/settings.json (merge into any existing "hooks" object):'
     echo ''
-    python3 - "{{repo}}" "{{config}}" <<'EOF'
-    import json, sys
-    repo, config = sys.argv[1], sys.argv[2]
-    entry = {"hooks": {"PreToolUse": [{"matcher": "mcp__.*", "hooks": [{
-        "type": "command",
-        "command": "python3 %s/hooks/outbound_guard.py --config %s" % (repo, config),
-        "timeout": 10}]}]}}
-    print(json.dumps(entry, indent=2))
-    EOF
+    python3 -I "{{repo}}/hooks/outbound_guard.py" --print-settings --config "{{config}}"
     echo ''
-    echo 'Belt and braces: also deny the sending tool outright wherever no session should send,'
-    echo 'in the same file (placeholder name; real tool names come from the seat'"'"'s connector):'
+    echo 'The policy (SMS on/off, listed numbers, owner addresses, caps) lives in that host config,'
+    echo 'never in the seat: the hook reads nothing from the seat directory. It refuses to run'
+    echo '(denies send-shaped tools) if the config sits inside a seat root or is writable by group'
+    echo 'or others. That is a tripwire, not a wall: a hard boundary needs a config AND a state dir'
+    echo '(~/.local/state/watchtower/outbound) that the agent'"'"'s OS user cannot write, e.g. owned by'
+    echo 'another user. Claude Code permission deny rules for Edit/Write on both are a second layer.'
+    echo ''
+    echo 'To stop a project from ever sending, put a deny in THAT project'"'"'s .claude/settings.json'
+    echo '(not the global file; real tool names come from the seat'"'"'s connector):'
     echo ''
     echo '  {"permissions": {"deny": ["mcp__sms-connector__send_message"]}}'
     echo ''
     echo 'The config shape is in {{repo}}/hooks/outbound_guard.example.json. The guard fails CLOSED:'
-    echo 'an unreadable config denies send-shaped tools. SMS stays off until a seat enables it.'
+    echo 'an unreadable config, a crash or unreadable input denies. SMS stays off until a seat enables it.'
 
 # Opt-in, this host only: the project roots whose sessions a profile's Stop hook serves; any other session's hook does nothing. `just session-roots acme ~/Development/acme` sets (absolute paths only), no roots shows, `--clear` removes
 [no-cd]
