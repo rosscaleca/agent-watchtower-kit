@@ -6,11 +6,16 @@ import os
 import sys
 import time
 
-args = json.loads(sys.argv[-1])
+try:
+    args, via = json.loads(sys.argv[-1]), "argv"
+    if not isinstance(args, dict):
+        raise ValueError
+except ValueError:
+    args, via = json.loads(sys.stdin.read()), "stdin"
 calls = os.environ.get("FAKE_SEND_CALLS")
 if calls:
     with open(calls, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"args": args, "cwd": os.getcwd()}) + "\n")
+        f.write(json.dumps({"args": args, "cwd": os.getcwd(), "via": via}) + "\n")
 mode = os.environ.get("FAKE_SEND_MODE", "sent-ok")
 reply = {"id": "msg-0001", "status": "sent", "to_addresses": [a.upper() for a in args["to"]],
          "cc_addresses": args.get("cc", []), "from_address": "seat@example.com",
@@ -22,6 +27,8 @@ elif mode == "cc-mismatch":
 elif mode == "nonzero-exit":
     print(json.dumps({"id": "msg-0009"}))
     sys.exit(1)
+elif mode == "odd-id":
+    reply["id"] = "m\tx\ny"
 elif mode == "sleep":
     time.sleep(30)
 if mode in ("mcp-wrapped", "mcp-error"):

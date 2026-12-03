@@ -7,6 +7,8 @@ Exit 0 sent, previewed or already sent; 2 refused; 3 send failed or not verified
 status lines; the body is never printed. Stdlib only.
 """
 import argparse
+import html as htmllib
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -19,7 +21,9 @@ import guard  # noqa: E402
 import render  # noqa: E402
 
 SEND_TIMEOUT = 120
-LOG_HEADER = ["sent_utc", "kind", "audience", "client_id", "message_id", "to", "subject"]
+LOG_HEADER = ["logged_utc", "state", "kind", "audience", "client_id", "message_id", "to", "subject"]
+_SPEC_KEYS = frozenset({"client_id", "subject", "kind", "to", "cc", "approved", "title", "status_line", "intro",
+                        "meta", "findings", "findings_heading", "sections", "untrusted", "actions", "footer"})
 _CLIENT_ID = re.compile(r"\A[A-Za-z0-9._:-]{1,200}\Z")
 _ACK_KEYS = {"client_id", "subject", "to", "kind"}
 
@@ -39,9 +43,13 @@ def _is_str_list(v):
 def validate_spec(spec):
     if not isinstance(spec, dict):
         _refuse("spec must be a JSON object")
+    for k in sorted(set(spec) - _SPEC_KEYS):
+        _refuse("spec %s is not an allowed field (brand, signature and actions_note are seat config)" % k)
     for k in ("client_id", "subject", "kind"):
         if not isinstance(spec.get(k), str) or not spec[k].strip():
             _refuse("spec %s must be a non-empty string" % k)
+    if any(ord(c) < 32 or ord(c) == 127 for c in spec["subject"]):
+        _refuse("spec subject must not contain control characters")
     if not _CLIENT_ID.match(spec["client_id"]):
         _refuse("spec client_id must be 1-200 characters of [A-Za-z0-9._:-]")
     if spec["kind"] not in guard.KINDS:
@@ -122,25 +130,61 @@ def _clean(v):
     return re.sub(r"[\t\r\n]", " ", str(v))
 
 
-def _logged_id(log_path, client_id):
+def _scan_log(log_path, client_id):
+    """(sent message id or None, pending timestamp or None) for ``client_id``, by column. Refuses a
+    log that is not readable or has a different header. A missing or empty log has no rows."""
     try:
-        with open(log_path, encoding="utf-8") as f:
-            for line in f:
-                cols = line.rstrip("\n").split("\t")
-                if len(cols) > 4 and cols[0] != LOG_HEADER[0] and cols[3] == client_id:
-                    return cols[4]
-    except OSError:
-        pass
-    return None
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        _refuse("log is not readable (%s)" % type(e).__name__)
+    if not lines:
+        return None, None
+    if lines[0].split("\t") != LOG_HEADER:
+        _refuse("log has a different format; migrate it or set `log`")
+    sent = pending = None
+    for line in lines[1:]:
+        cols = line.split("\t")
+        if len(cols) < 6 or cols[4] != client_id:
+            continue
+        if cols[1] == "sent":
+            sent = cols[5]
+        elif cols[1] == "pending" and pending is None:
+            pending = cols[0]
+    return sent, pending
 
 
 def _append_log(log_path, row):
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    new = not os.path.exists(log_path)
-    with open(log_path, "a", encoding="utf-8") as f:
-        if new:
+    with open(log_path, "a", encoding="utf-8", errors="backslashreplace") as f:
+        if f.tell() == 0:
             f.write("\t".join(LOG_HEADER) + "\n")
         f.write("\t".join(_clean(c) for c in row) + "\n")
+
+
+class _Visible(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.text, self.hrefs = [], []
+
+    def handle_data(self, data):
+        self.text.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        for k, v in attrs:
+            if k in ("href", "src", "action") and v:
+                self.hrefs.append(v)
+
+
+def leak_text(subject, text_body, html_body):
+    """Everything a recipient could see or follow: subject, text part, the visible text of the final
+    HTML (entities unescaped) and every link target."""
+    p = _Visible()
+    p.feed(html_body)
+    p.close()
+    return "\n".join([subject, text_body, htmllib.unescape("".join(p.text))] + p.hrefs)
 
 
 def _lc(v):
@@ -163,8 +207,9 @@ def run(spec_path, seat, preview):
     if not isinstance(log_rel, str):
         _refuse("notices.json log must be a path")
     log_path = os.path.join(seat, log_rel)
-    if not _inside(seat, log_path):
-        _refuse("notices.json log resolves outside the seat directory")
+    if not _inside(seat, log_path) or os.path.realpath(log_path) == os.path.realpath(seat) \
+            or os.path.isdir(log_path):
+        _refuse("notices.json log must be a file inside the seat directory")
 
     to = spec["to"] if "to" in spec else list(recipients["owner"])   # 2
     cc = spec.get("cc") or []
@@ -172,7 +217,9 @@ def run(spec_path, seat, preview):
     audience = guard.audience_of(recipients, to[0]) if to else None
 
     style_cfg = settings
-    if audience == "client":
+    if audience == "correspondent" and kind == "ack":
+        style = {}
+    elif audience == "client":
         style = {"brand": style_cfg.get("client_brand", ""), "signature": style_cfg.get("client_signature", ""),
                  "actions_note": style_cfg.get("client_actions_note", "")}
     else:
@@ -189,18 +236,20 @@ def run(spec_path, seat, preview):
         if not isinstance(ack, str) or not ack.strip():
             _refuse("notices.json has no ack_text")
         render_spec = {"subject": spec["subject"], "kind": "ack", "intro": ack}
-        style["actions_note"] = ""
 
     text_body = render.render_text(render_spec, style)
+    html_body = render.render_html(render_spec, style)
     check = guard.check_send(recipients, settings, to, cc, kind,      # 3
-                             spec["subject"] + "\n" + text_body, spec.get("approved"))
+                             leak_text(spec["subject"], text_body, html_body), spec.get("approved"))
     if not check.ok:
         _refuse("; ".join(check.reasons))
     prefixes = settings.get("prefixes") or {}
-    prefix = prefixes.get(check.audience, "") if isinstance(prefixes, dict) else ""
-    if isinstance(prefix, str) and prefix and not spec["subject"].startswith(prefix):   # 4
+    prefix = prefixes.get(check.audience) if isinstance(prefixes, dict) else None
+    if not isinstance(prefix, str):                                  # 4
+        _refuse("notices.json prefixes has no string prefix for the %s audience (use \"\" to opt out)"
+                % check.audience)
+    if not spec["subject"].startswith(prefix):
         _refuse("subject must start with %r for the %s audience" % (prefix, check.audience))
-    html_body = render.render_html(render_spec, style)
 
     if preview:                                                      # 7
         with open(preview, "w", encoding="utf-8") as f:
@@ -209,10 +258,13 @@ def run(spec_path, seat, preview):
               % (preview, len(html_body.encode("utf-8")), len(text_body.encode("utf-8"))))
         return 0
 
-    prior = _logged_id(log_path, spec["client_id"])                  # 8
-    if prior is not None:
-        print("already sent: id=%s" % prior)
+    sent_id, pending = _scan_log(log_path, spec["client_id"])        # 8
+    if sent_id is not None:
+        print("already sent: id=%s" % sent_id)
         return 0
+    if pending is not None:
+        return _not_verified("an earlier attempt may have sent (pending since %s)" % pending, None,
+                             "read its status before any resend \u2014 to retry, remove the pending row")
 
     argv = settings.get("send_command")
     if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)):
@@ -220,14 +272,27 @@ def run(spec_path, seat, preview):
     shape = settings.get("output_shape", "plain")
     if shape not in ("plain", "mcp"):
         _refuse("notices.json output_shape must be 'plain' or 'mcp'")
+    input_mode = settings.get("send_input", "stdin")
+    if input_mode not in ("stdin", "argv"):
+        _refuse("notices.json send_input must be 'stdin' or 'argv'")
     args = {"to": check.to, "subject": spec["subject"], "text": text_body, "html": html_body,
             "client_id": spec["client_id"]}
     if check.cc:
         args["cc"] = check.cc
-    tail = "read its status before any resend"
+    tail = "read its status before any resend; its pending log row stays"
+    try:
+        _append_log(log_path, [_now(), "pending", kind, check.audience, spec["client_id"], "",
+                               ",".join(check.to), spec["subject"]])
+    except Exception as e:
+        _refuse("could not write the pending log row (%s); nothing was sent" % type(e).__name__)
+    payload = json.dumps(args)
     try:                                                             # 9
-        proc = subprocess.run(argv + [json.dumps(args)], capture_output=True, text=True,
-                              timeout=SEND_TIMEOUT, cwd=seat)
+        if input_mode == "stdin":
+            proc = subprocess.run(argv, input=payload, capture_output=True, text=True,
+                                  timeout=SEND_TIMEOUT, cwd=seat)
+        else:
+            proc = subprocess.run(argv + [payload], capture_output=True, text=True,
+                                  timeout=SEND_TIMEOUT, cwd=seat)
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         return _not_verified("the send command timed out", _msg_id(out), tail)
@@ -248,15 +313,19 @@ def run(spec_path, seat, preview):
         return _not_verified("to_addresses do not match the recipients", mid, tail)
     if _lc(reply.get("cc_addresses")) != sorted(check.cc):
         return _not_verified("cc_addresses do not match the recipients", mid, tail)
-    sent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    note = ""
     try:                                                             # 11
-        _append_log(log_path, [sent, kind, check.audience, spec["client_id"], mid or "",
+        _append_log(log_path, [_now(), "sent", kind, check.audience, spec["client_id"], mid or "",
                                ",".join(check.to), spec["subject"]])
-    except OSError:
-        note = " (log write failed; do not resend)"
-    print("sent+verified: id=%s to=%s cc=%s%s" % (mid or "", ",".join(check.to), ",".join(check.cc), note))
+    except Exception as e:
+        print("sent+verified: id=%s \u2014 NOT logged (%s); record it before any resend"
+              % (mid or "", type(e).__name__))
+        return 3
+    print("sent+verified: id=%s to=%s cc=%s" % (mid or "", ",".join(check.to), ",".join(check.cc)))
     return 0
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def _not_verified(why, mid, tail):
