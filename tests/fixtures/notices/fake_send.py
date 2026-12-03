@@ -27,6 +27,13 @@ elif mode == "cc-mismatch":
 elif mode == "nonzero-exit":
     print(json.dumps({"id": "msg-0009"}))
     sys.exit(1)
+elif mode == "display-name":
+    reply["to_addresses"] = ["Pat Owner <%s>" % a.upper() for a in args["to"]]
+    reply["cc_addresses"] = ['"The Boss" <%s>' % a for a in args.get("cc", [])]
+elif mode == "two-in-one":
+    reply["to_addresses"] = [", ".join(args["to"] + ["extra@example.net"])]
+elif mode == "non-string-to":
+    reply["to_addresses"] = args["to"] + [5]
 elif mode == "odd-id":
     reply["id"] = "m\tx\ny"
 elif mode == "sleep":

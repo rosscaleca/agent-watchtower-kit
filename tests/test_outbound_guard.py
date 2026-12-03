@@ -263,7 +263,8 @@ class TestGuard(Base):
             return real(fd, op)
         with mock.patch.object(og.fcntl, "flock", spy):
             self.assertIsNone(self.send(self.event(to=NUM, text="a")))
-        self.assertIn(fcntl.LOCK_EX, held)
+        self.assertTrue(any(op & fcntl.LOCK_EX for op in held), held)
+        self.assertTrue(all(op & fcntl.LOCK_NB for op in held), held)   # never an unbounded wait
 
     def test_corrupt_state_denies_without_crashing(self):
         self.assertIsNone(self.send(self.event(to=NUM, text="a")))
@@ -290,6 +291,63 @@ class TestGuard(Base):
         self.assertIsNone(self.decide(self.event(tool="SendMessage", to="x")))   # not an MCP tool
         self.assertIsNone(self.decide({"tool_name": 5}))
 
+    # I3: reply, forward and routing tools take recipients from content or reroute future mail
+    def test_reply_forward_routing_without_a_rule_are_denied(self):
+        for tool in ("mcp__mail-connector__reply_to_message", "mcp__mail-connector__forward_message",
+                     "mcp__mail-connector__update_routing", "mcp__mail-connector__set_forwarding",
+                     "mcp__x__ReplyAll", "mcp__x__auto-forward", "mcp__x__RoutingRules"):
+            with self.subTest(tool=tool):
+                self.assertIn("no send rule", self.decide(self.event(tool=tool)))
+                self.assertIn("fail closed", self.decide(self.event(tool=tool), cfg=None))
+
+    # I6: tool part parsing and case
+    def test_tool_part_is_everything_after_the_server(self):
+        self.assertIn("no send rule", self.decide(self.event(tool="mcp__x__send__now")))
+        self.assertIsNotNone(self.decide(self.event(tool="mcp__x__send__now"), cfg=None))
+        self.assertIn("never allowed", self.decide(self.event(tool="mcp__x__list__campaigns")))
+
+    def test_host_lists_match_case_insensitively(self):
+        self.cfg["deny"] = ["MCP__X__Delete_*"]
+        self.assertIn("deny list", self.decide(self.event(tool="mcp__x__delete_thread")))
+        self.cfg["deny"] = ["mcp__x__delete_*"]
+        self.assertIn("deny list", self.decide(self.event(tool="mcp__X__DELETE_Thread")))
+        self.cfg["deny"] = []
+        self.cfg["allow"] = ["MCP__SMS__Get_SMS_History"]
+        self.assertIsNone(self.decide(self.event(tool="mcp__sms__get_sms_history")))
+        self.cfg["allow"] = ["mcp__sms__get_sms_history"]
+        self.assertIsNone(self.decide(self.event(tool="mcp__SMS__Get_Sms_History")))
+
+    READS = ("mcp__sms__get_sms_history", "mcp__x__get_status_msg", "mcp__x__uses_end_date",
+             "mcp__gmail__get_sender_profile")
+
+    def test_read_tools_are_denied_unless_allow_listed(self):
+        for tool in self.READS:
+            with self.subTest(tool=tool):
+                self.assertIn("no send rule", self.decide(self.event(tool=tool)))
+        self.cfg["allow"] = list(self.READS)
+        for tool in self.READS:
+            with self.subTest(tool=tool):
+                self.assertIsNone(self.decide(self.event(tool=tool)))
+                # Only the exact name: a sibling tool is still judged by its name.
+                self.assertIsNotNone(self.decide(self.event(tool=tool + "_now")))
+
+    def test_allow_never_exempts_the_always_denied(self):
+        self.cfg["allow"] = ["mcp__x__list_campaigns", "mcp__x__list_subscribers", "mcp__x__bulk_lookup"]
+        for tool in self.cfg["allow"]:
+            with self.subTest(tool=tool):
+                self.assertIn("never allowed", self.decide(self.event(tool=tool)))
+
+    def test_allow_does_not_override_deny_or_a_send_rule(self):
+        self.cfg["allow"] = ["mcp__sms-connector__send_message", "mcp__x__get_sms_history"]
+        self.cfg["deny"] = ["mcp__x__get_sms_history"]
+        self.assertIn("deny list", self.decide(self.event(tool="mcp__x__get_sms_history")))
+        # The send rule still applies: an unlisted number is refused.
+        self.assertIn("not in", self.decide(self.event(to="+15550100999", text="hi")))
+
+    def test_unreadable_config_has_no_allow_list(self):
+        for tool in self.READS:
+            self.assertIn("fail closed", self.decide(self.event(tool=tool), cfg=None))
+
 
 class TestConfigShape(Base):
     """C1 / S1: a misshaped host config is unreadable, never silently skipped."""
@@ -303,6 +361,8 @@ class TestConfigShape(Base):
 
     def test_good_config_loads(self):
         cfg, problem = self.load(self.cfg)
+        self.assertIsNotNone(cfg, problem)
+        cfg, problem = self.load(dict(self.cfg, allow=["mcp__sms-connector__get_sms_history"]))
         self.assertIsNotNone(cfg, problem)
 
     def test_misshaped_configs_are_unreadable(self):
@@ -321,6 +381,8 @@ class TestConfigShape(Base):
             with_(seats={self.root: {"sms": {"enabled": True, "numbers": [5]}}}),
             with_(seats={self.root: {"sms": []}}),
             with_(seats={self.root: {"email_owner": None}}),
+            with_(allow="mcp__x__get_sms_history"), with_(allow=[1]), with_(allow={"a": 1}),
+            with_(allow=None),
         ]
         for doc in bad:
             cfg, problem = self.load(doc)
@@ -432,6 +494,81 @@ class TestMain(Base):
         self.assertEqual(rc, 0)
         self.assertTrue(self.denied(out))
 
+    def reason(self, out):
+        return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+
+    # Minor 2: the deny says WHY the config was not used
+    def test_unusable_config_deny_names_its_cause(self):
+        def write(path, doc, mode):
+            with open(path, "w") as fh:
+                json.dump(doc, fh)
+            os.chmod(path, mode)
+            return path
+        causes = [
+            (write(os.path.join(self.top, "group.json"), self.cfg, 0o664), "writable by group or others"),
+            (write(os.path.join(self.root, "host.json"), self.cfg, 0o600), "inside a seat root"),
+            (write(os.path.join(self.top, "bad.json"), {**self.cfg, "allow": 5}, 0o600), "misshaped"),
+            (os.path.join(self.top, "nope.json"), "unreadable"),
+            ("host.json", "not absolute"),
+        ]
+        for path, cause in causes:
+            with self.subTest(cause=cause):
+                rc, out = self.run_main(self.event(to=NUM, text="hi"), path)
+                self.assertEqual(rc, 0)
+                self.assertTrue(self.denied(out))
+                self.assertIn(cause, self.reason(out))
+                self.assertIn("fail closed", self.reason(out))
+
+    def test_malformed_allow_through_main_denies_send_shaped_reads(self):
+        path = self.cfg_file({**self.cfg, "allow": "mcp__sms__get_sms_history"}, mode=0o600)
+        rc, out = self.run_main(self.event(tool="mcp__sms__get_sms_history"), path)
+        self.assertTrue(self.denied(out))
+        path = self.cfg_file({**self.cfg, "allow": ["mcp__sms__get_sms_history"]}, mode=0o600)
+        rc, out = self.run_main(self.event(tool="mcp__sms__get_sms_history"), path)
+        self.assertEqual((rc, out), (0, ""))
+
+    # I6 / final wave: a held lock denies within the bound instead of outliving the hook timeout
+    def test_held_lock_denies_within_the_bound(self):
+        import fcntl
+        import time
+        os.makedirs(self.state, mode=0o700)
+        fd = os.open(os.path.join(self.state, "outbound.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        start = time.monotonic()
+        rc, out = self.run_main(self.event(to=NUM, text="hi"), self.cfg_file(mode=0o600))
+        took = time.monotonic() - start
+        self.assertEqual(rc, 0)
+        self.assertTrue(self.denied(out))
+        self.assertIn("rate state is locked", self.reason(out))
+        self.assertGreaterEqual(took, og.LOCK_WAIT_SECONDS * 0.9)
+        self.assertLess(took, og.LOCK_WAIT_SECONDS + 2)
+        self.assertLess(og.LOCK_WAIT_SECONDS, og.HOOK_TIMEOUT_SECONDS / 2)
+        self.assertEqual([f for f in os.listdir(self.state) if f.endswith(".json")], [])   # not counted
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        rc, out = self.run_main(self.event(to=NUM, text="hi"), self.cfg_file(mode=0o600))
+        self.assertEqual((rc, out), (0, ""))
+
+    # I2: a broken guard.py must not turn the hook into a non-blocking crash
+    def test_import_failure_denies(self):
+        kit = os.path.join(self.top, "kit")
+        os.makedirs(os.path.join(kit, "hooks"))
+        os.makedirs(os.path.join(kit, "notices"))
+        shutil.copy(os.path.join(HERE, "..", "hooks", "outbound_guard.py"), os.path.join(kit, "hooks"))
+        with open(os.path.join(kit, "notices", "guard.py"), "w") as fh:
+            fh.write("def normalize_address(s:\n    return s\n")
+        for tool in ("mcp__sms-connector__send_message", "mcp__x__get_messages"):
+            with self.subTest(tool=tool):
+                proc = subprocess.run(
+                    [sys.executable, "-I", os.path.join(kit, "hooks", "outbound_guard.py"),
+                     "--config", self.cfg_file(mode=0o600), "--state-dir", self.state],
+                    input=json.dumps(self.event(tool=tool, to=NUM, text="hi")).encode(), capture_output=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                body = json.loads(proc.stdout)["hookSpecificOutput"]
+                self.assertEqual(body["permissionDecision"], "deny")
+                self.assertIn("SyntaxError", body["permissionDecisionReason"])
+                self.assertIn("denied", body["permissionDecisionReason"])
+
     def test_misshaped_configs_through_main_deny_send_tools(self):
         for doc in ({**self.cfg, "deny": 5}, {**self.cfg, "send": {"tool": "x"}},
                     {**self.cfg, "seats": {self.root: {"sms": {"enabled": True, "numbers": None}}}}):
@@ -461,8 +598,12 @@ class TestMain(Base):
         entry = og.settings_entry(repo, config)
         hook = entry["hooks"]["PreToolUse"][0]
         self.assertEqual(hook["matcher"], "mcp__.*")
+        self.assertEqual(set(hook), {"matcher", "hooks"})
         cmd = hook["hooks"][0]
+        self.assertEqual(cmd["timeout"], og.HOOK_TIMEOUT_SECONDS)
         self.assertEqual(cmd["timeout"], 10)
+        # A hook that times out or cannot start blocks the call instead of letting it through.
+        self.assertEqual(cmd["onFailure"], "block")
         self.assertEqual(shlex.split(cmd["command"]),
                          ["python3", "-I", repo + "/hooks/outbound_guard.py", "--config", config])
 
@@ -470,7 +611,15 @@ class TestMain(Base):
         with open(os.path.join(HERE, "..", "hooks", "outbound_guard.example.json")) as fh:
             raw = fh.read()
         doc = json.loads(raw)
-        self.assertEqual(set(doc), {"deny", "send", "seats"})
+        self.assertEqual(set(doc), {"allow", "deny", "send", "seats"})
+        self.assertEqual(doc["allow"], [])       # nothing exempted until the owner names a read tool
+        # The connector verbs the docs tell owners to deny, and what the hook makes of each.
+        for glob, tool in (("mcp__mail-connector__reply_*", "mcp__mail-connector__reply_to_message"),
+                           ("mcp__mail-connector__*forward*", "mcp__mail-connector__set_forwarding"),
+                           ("mcp__mail-connector__*routing*", "mcp__mail-connector__update_routing")):
+            self.assertIn(glob, doc["deny"])
+            self.assertIn("deny list", og.decide({"tool_name": tool, "cwd": self.root, "tool_input": {}},
+                                                 doc, self.state, NOW))
         for rule in doc["send"]:
             self.assertIn(rule["channel"], ("sms", "email"))
         mail = [r for r in doc["send"] if r["channel"] == "email"][0]

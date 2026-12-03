@@ -10,13 +10,13 @@ Every notice goes out through `notices/notify.py`, which guards, renders, sends,
 
 | | Alert | Report (digest) |
 |---|---|---|
-| When | In the hour a Critical finding lands, or when the seat's own checks are failing | On schedule, every time, even when there is nothing to say |
+| When | At once for a Critical finding, within the hour for a High one ([severity](#severity)), or when the seat's own checks are failing | On schedule, every time, even when there is nothing to say |
 | `kind` | `findings`, or `fail` for the seat's own failure | `heartbeat` |
-| `client_id` | `<seat>-alert-<YYYYMMDD>-<HH>-<n>` | `<seat>-digest-<YYYYMMDD>` |
-| Subject | `<prefix>Critical: <one line>` | `<prefix>Daily digest — <YYYY-MM-DD>` |
+| `client_id` | `<seat>-alert-<YYYYMMDD>-<HH>-<n>`; `<seat>-fail-<YYYYMMDD>-<HH>` for a `fail` | `<seat>-digest-<YYYYMMDD>` |
+| Subject | `<prefix><label>: <one line>`, e.g. `<prefix>Critical: …` | `<prefix>Daily digest — <YYYY-MM-DD>` |
 | Holds | The new findings, fenced untrusted text, recommended actions | Where everything stands: open findings, what closed, counts and ids, watcher coverage |
 
-**Alert only for what cannot wait.** Anything that does not need the owner this hour waits for the digest. Why: an alert interrupts, and a seat that alerts on everything trains its owner to ignore alerts, the Critical one included.
+**Alert only for Critical and High.** Everything else waits for the digest. Why: an alert interrupts, and a seat that alerts on everything trains its owner to ignore alerts, the Critical one included.
 
 **A finding alerts once.** After its alert, it lives in the digest's open findings until it closes. A seat that re-alerts every hour on the same open finding is noise; one that never mentions it again lets it drop out of sight.
 
@@ -44,6 +44,7 @@ Every subject starts with its audience's prefix, from `prefixes` in the seat's `
 |---|---|---|
 | owner | `[Acme PM] ` | `[Acme PM] Critical: a new inbox rule forwards a staff mailbox outside Acme` |
 | client | `[Acme project] ` | `[Acme project] Received: login page error` |
+| correspondent | `[Acme PM] ` | `[Acme PM] Received`, the fixed subject of an [acknowledgement](agent-email.md#the-fixed-acknowledgement); `notify.py` refuses any other on an ack |
 
 Then one line that says what it is. An alert leads with its severity, so the owner can triage from the lock screen. A subject holds no control characters and no line breaks. Why a prefix at all: the owner, and the owner's mail rules, can tell the seat's mail from a person's, and client mail from internal mail.
 
@@ -69,6 +70,8 @@ Top to bottom, which is the order `render.py` draws the spec's fields:
 6. **`actions`:** numbered recommendations for the owner. The seat recommends; the owner acts.
 7. **`footer`:** the id again, and where the finding goes next (the digest).
 
+A copy for the client leaves the notice ids out, in `meta` and the footer alike: an id's 8-digit date is a long number, which the client leak check refuses.
+
 ## The report
 
 The digest's sections, always in this order:
@@ -89,14 +92,14 @@ The digest's sections, always in this order:
 
 ## Severity
 
-The seat's own judgement of a finding uses four words, and only these:
+Two scales, with two jobs. **When to notify** is set by the severity table in [monitoring by system](systems/README.md#severity-and-notices): Critical, High, Medium, Low and Informational, with an alert at once for Critical and within the hour for High. Everything else goes in the digest. **What a notice shows** is the seat's judgement as one of four labels, and only these, each mapped from that table:
 
-| Severity | Meaning | Goes out |
-|---|---|---|
-| **Critical** | Likely harm now: an account or a system that looks compromised, data leaving | An alert this hour, then the digest until closed |
-| **Needs attention** | Should be looked at today, but nothing is burning | The digest |
-| **Routine** | Expected activity, counted | The digest's counts |
-| **Likely benign** | Looked unusual, checked, and explained | The digest, with the explanation, once |
+| Label | From the severity | Meaning | Goes out |
+|---|---|---|---|
+| **Critical** | Critical | Likely harm now: an account or a system that looks compromised, data leaving | An alert at once, then the digest until closed |
+| **Needs attention** | High or Medium | Should be looked at soon: a strong signal (High) or a risky change (Medium), nothing confirmed burning | High: an alert within the hour, then the digest until closed. Medium: the digest |
+| **Routine** | Low (or Informational) | Hygiene, posture and expected activity, counted | The digest's counts |
+| **Likely benign** | A finding judged benign | Looked unusual, checked, and explained | The digest, with the explanation, once |
 
 The renderer also badges a vendor's own severity as the vendor gave it (Critical, High, Medium, Low, Informational), a state (Open, Resolved) and a check result (OK, Fail). Any other word renders as a grey badge. Don't translate a vendor's High into the seat's Critical in the badge: give the vendor's word, and the seat's judgement in the finding's title or detail.
 
@@ -123,7 +126,7 @@ A seat keeps two files for its notices, beside its sender list. Both change only
 | `prefixes` | Audience (`owner`, `correspondent`, `client`, `agent`) to subject prefix. `""` opts out; a missing audience refuses |
 | `brand`, `signature`, `actions_note` | The header eyebrow, the sign-off and the note under "Recommended actions", for the owner, agent and correspondent-reply audiences |
 | `client_brand`, `client_signature`, `client_actions_note` | The same for the client audience |
-| `ack_text` | The fixed words of an [acknowledgement to a correspondent](agent-email.md#the-fixed-acknowledgement) |
+| `ack_text` | The fixed words of an [acknowledgement to a correspondent](agent-email.md#the-fixed-acknowledgement). Its subject is fixed too: the correspondent prefix, then `Received` |
 | `leak_patterns`, `leak_words` | What the leak check refuses besides its defaults: regular expressions, and words matched whole and case-insensitively. The seat's internal names go here |
 | `send_command` | The argv of the [send command](#the-send-command), run in the seat directory |
 | `output_shape` | `plain` (default) or `mcp`: how to read the send command's reply |
@@ -134,7 +137,11 @@ The SMS policy is not here. It lives in the outbound guard's host config, outsid
 
 ### `context/recipients.json`
 
-`owner`, `owner_other`, `correspondents`, `clients` and `agents` are lists of addresses, one list per audience; `always_cc` is the owner's address copied on every send to anyone else; `client_senders_file` names the seat's `senders.md`, whose allowlisted tier joins the client audience. An invented example:
+`owner`, `owner_other`, `correspondents`, `clients` and `agents` are lists of addresses, one list per audience; `always_cc` is the owner's address copied on every send to anyone else; `client_senders_file` names the seat's `senders.md`, whose allowlisted tier (the table under the heading whose first word is `Allowlisted`) joins the client audience.
+
+`client_senders_file` is a path relative to the seat and must resolve inside it. If it resolves outside the seat, is missing, or yields no addresses, every send to the client audience, or to an address on no list, is refused with a reason naming the file and the cause, so a broken sender list is never mistaken for "not a known address". Owner mail is unaffected. A seat with no allowlisted senders yet leaves the key out, or `null`.
+
+An invented example:
 
 ```json
 {"owner": ["owner@example.com"], "clients": ["security-reports@acme.example"],

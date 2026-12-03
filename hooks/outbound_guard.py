@@ -9,20 +9,28 @@ Why it fails CLOSED while ``stop_drain`` fails OPEN: a missed wake is recoverabl
 turn boundary, or the digest, re-reads the logs), but a sent text is not. A PreToolUse hook that
 exits with anything but 0 or 2 is a NON-blocking error, so a crash would let the send through:
 ``main`` therefore catches every error and prints a deny ("outbound guard error: <Type>; denied"),
-and unreadable or unparseable input is a deny too. An unreadable or misshaped host config denies
-send-shaped tools; tools that cannot send (``get_messages`` and the like) still pass.
+a failed import of ``notices/guard.py`` denies every call the same way, and unreadable or
+unparseable input is a deny too. An unreadable or misshaped host config denies send-shaped tools,
+naming why; tools that cannot send (``get_messages`` and the like) still pass. The settings entry
+sets ``"onFailure": "block"``, so a hook that times out or cannot start blocks the call too, and
+the rate lock is taken with a bounded wait (``LOCK_WAIT_SECONDS``) well inside the hook timeout.
 
 Where the policy lives. The policy that decides what may be sent (SMS on or off, the listed
 numbers, the owner addresses, the caps) is in the HOST config, never in files the guarded session
 can edit, and the hook reads nothing from the seat's ``context/``. It also refuses (denies
 send-shaped tools) when the host config sits inside any configured seat root or is writable by
-group or others. That is a tripwire, not a wall: a hard boundary needs a host config, and a state
-directory, that the agent's OS user cannot write (for example owned by another user). Claude Code
-permission deny rules on Edit/Write of those paths are a second layer, not the boundary.
+group or others. That is a tripwire, not a wall: it stops a confused or injected agent, and makes a
+deliberate bypass a visible edit. To raise the bar, the CONFIG file and its directory must not be
+writable by the agent's OS user (owned by another user, say). The state directory must stay
+writable: the hook runs as that same user, and denies every text when it cannot record one.
+Claude Code permission deny rules are a second layer, not a wall: ``Edit(~/.config/...)`` or
+``Edit(//abs/path)`` (an Edit rule covers the Write tool too; a ``Write(path)`` rule never matches,
+and a single-slash ``Edit(/abs/path)`` is anchored at the project and protects nothing).
 
 Host config (``--config``, an absolute path; JSON)::
 
-    {"deny":  ["<glob>", ...],                      # full tool names refused outright
+    {"allow": ["<exact tool name>", ...],           # read tools the name heuristic would deny
+     "deny":  ["<glob>", ...],                      # full tool names refused outright
      "send":  [{"tool": "<glob>", "channel": "sms"|"email",
                 "to_fields": [...], "text_fields": [...], "allowed_fields": [...]}],
      "seats": {"<abs project root>": {
@@ -30,13 +38,17 @@ Host config (``--config``, an absolute path; JSON)::
                  "max_chars": 160, "default_country_code": null},
          "email_owner": ["owner@example.com"]}}}
 
-``deny`` and ``send[].tool`` match the full tool name with ``fnmatchcase``. The seat is the
-longest root containing the event's ``cwd`` (realpath). Rules:
+``deny`` and ``send[].tool`` match the full tool name with ``fnmatchcase``, both lowercased;
+``allow`` names exact tools, compared lowercased. The seat is the longest root containing the
+event's ``cwd`` (realpath). Rules:
 
-* always denied, config or not: campaign, bulk, broadcast and subscribe tools. The built-in lists
-  match the tool part of an ``mcp__<server>__<tool>`` name lowercased with ``_`` and ``-``
-  removed, so ``BulkSend`` and ``send-campaign`` are caught and the server name is ignored;
-* a send-shaped tool (``send``, ``sms``, ``textmessage``) with no send rule is denied;
+* always denied, config or not, and whatever ``allow`` says: campaign, bulk, broadcast and
+  subscribe tools. The built-in lists match the tool part of an ``mcp__<server>__<tool>`` name
+  (everything after the server, so ``send__now`` counts) lowercased with ``_`` and ``-`` removed,
+  so ``BulkSend`` and ``send-campaign`` are caught and the server name is ignored;
+* a send-shaped tool (``send``, ``sms``, ``textmessage``, ``reply``, ``forward``, ``routing``) with
+  no send rule is denied, unless ``allow`` names it exactly. The substring heuristic has false
+  positives (``get_sender_profile``); ``allow`` is the escape hatch for a read tool;
 * any ``tool_input`` key outside the rule's ``to_fields``, ``text_fields`` and
   ``allowed_fields`` is denied, so a ``cc`` cannot ride along unchecked;
 * SMS: ``sms.enabled`` must be true; every recipient must be in ``sms.numbers`` (any common
@@ -48,8 +60,9 @@ longest root containing the event's ``cwd`` (realpath). Rules:
 
 ``decide`` only decides. ``main`` records an allowed SMS in ``<state-dir>/<sha1(seat)[:12]>.json``
 (timestamps pruned after 24 h) while holding an exclusive ``flock`` on ``<state-dir>/outbound.lock``
-across the check and the record. A deny reason never prints a full number or address: numbers
-show their last four digits, addresses their domain. No opinion is exit 0 with no output.
+across the check and the record; a lock it cannot get within ``LOCK_WAIT_SECONDS`` is a deny ("rate
+state is locked"). A deny reason never prints a full number or address: numbers show their last
+four digits, addresses their domain. No opinion is exit 0 with no output.
 """
 import argparse
 import fnmatch
@@ -62,17 +75,30 @@ import re
 import shlex
 import sys
 import tempfile
+import time
 from datetime import datetime
 from typing import Any, List, Optional, Tuple
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "notices"))
-from guard import normalize_address  # noqa: E402
+_IMPORT_ERROR = ""
+try:
+    # Inside a try: a broken guard.py (or mask.py) must deny, never crash. A crash exits 1, which
+    # Claude Code treats as a non-blocking error, so the call would go through.
+    from guard import normalize_address  # noqa: E402
+except BaseException as _exc:  # noqa: B902
+    _IMPORT_ERROR = type(_exc).__name__
+
+    def normalize_address(s):   # never reached: main denies first
+        return None
 
 # Matched against the normalized tool part (lowercase, no "_" or "-"), never the server name.
 ALWAYS_DENIED = ["*campaign*", "*bulk*", "*broadcast*", "*subscribe*"]
-FAIL_CLOSED = ALWAYS_DENIED + ["*send*", "*sms*", "*textmessage*"]
+FAIL_CLOSED = ALWAYS_DENIED + ["*send*", "*sms*", "*textmessage*", "*reply*", "*forward*", "*routing*"]
 DEFAULT_STATE_DIR = os.path.join("~", ".local", "state", "watchtower", "outbound")
 DEFAULT_MAX_CHARS, DEFAULT_PER_HOUR, DEFAULT_PER_DAY = 160, 3, 10
+HOOK_TIMEOUT_SECONDS = 10      # the settings entry's timeout
+LOCK_WAIT_SECONDS = 2.0        # bounded wait for the rate lock, well inside the hook timeout
+LOCK_RETRY_SECONDS = 0.05
 RECIPIENT_KEYS = ("number", "phone", "address", "email")
 CHANNELS = ("sms", "email")
 
@@ -82,14 +108,21 @@ class Deny(Exception):
 
 
 def _matches(tool: str, globs) -> bool:
-    return any(fnmatch.fnmatchcase(tool, g) for g in globs)
+    """A host-config glob match on the full tool name, case-insensitive."""
+    return any(fnmatch.fnmatchcase(tool.lower(), g.lower()) for g in globs)
+
+
+def _allowed(tool: str, names) -> bool:
+    """An exact, case-insensitive match against the host config's ``allow`` names."""
+    return tool.lower() in {n.lower() for n in names}
 
 
 def _builtin(tool: str, globs) -> bool:
-    """Match ``globs`` against the normalized tool part of an ``mcp__<server>__<tool>`` name."""
+    """Match ``globs`` against the normalized tool part of an ``mcp__<server>__<tool>`` name: all
+    of it after the server, so ``mcp__x__send__now`` is judged on ``send__now``."""
     if not tool.startswith("mcp__") or "__" not in tool[5:]:
         return False
-    name = re.sub(r"[_\-]", "", tool.rsplit("__", 1)[1].lower())
+    name = re.sub(r"[_\-]", "", tool[5:].split("__", 1)[1].lower())
     return any(fnmatch.fnmatchcase(name, g) for g in globs)
 
 
@@ -193,8 +226,9 @@ def _valid_seat(seat) -> bool:
 def _valid_cfg(doc) -> bool:
     if not isinstance(doc, dict):
         return False
-    if "deny" in doc and not _is_str_list(doc["deny"]):
-        return False
+    for key in ("allow", "deny"):
+        if key in doc and not _is_str_list(doc[key]):
+            return False
     send = doc.get("send")
     if not isinstance(send, list):
         return False
@@ -330,23 +364,25 @@ def _check_email(rule, tool_input, policy) -> None:
                        % _mask_address(raw))
 
 
-def _decide(event, host_cfg, state_dir, now):
-    """``(reason or None, record or None)``; record is what ``evaluate`` writes on an allow."""
+def _decide(event, host_cfg, state_dir, now, cfg_problem=""):
+    """``(reason or None, record or None)``; record is what ``evaluate`` writes on an allow.
+    ``cfg_problem`` is why ``host_cfg`` is None, for the deny reason."""
     tool = event.get("tool_name") if isinstance(event, dict) else None
     if not isinstance(tool, str):
         return None, None
-    if _builtin(tool, ALWAYS_DENIED):
+    if _builtin(tool, ALWAYS_DENIED):        # before the config: ``allow`` never exempts these
         return "campaign, bulk, broadcast and subscribe tools are never allowed from a session", None
     if not isinstance(host_cfg, dict):
         if _builtin(tool, FAIL_CLOSED):
-            return "the outbound guard's config is unreadable, so send tools are held (fail closed)", None
+            return ("the outbound guard's config is not usable (%s), so send tools are held (fail closed)"
+                    % (cfg_problem or "the config is unreadable")), None
         return None, None
     if _matches(tool, host_cfg.get("deny", [])):
         return "this tool is on the host deny list", None
-    rule = next((r for r in host_cfg["send"] if fnmatch.fnmatchcase(tool, r["tool"])), None)
+    rule = next((r for r in host_cfg["send"] if _matches(tool, [r["tool"]])), None)
     if rule is None:
-        if _builtin(tool, FAIL_CLOSED):
-            return "send-shaped tool has no send rule", None
+        if _builtin(tool, FAIL_CLOSED) and not _allowed(tool, host_cfg.get("allow", [])):
+            return "send-shaped tool has no send rule (a read tool can be allow-listed by exact name)", None
         return None, None
     try:
         seat, policy = _find_seat(event.get("cwd"), host_cfg["seats"])
@@ -362,21 +398,37 @@ def _decide(event, host_cfg, state_dir, now):
     return None, None
 
 
-def decide(event: dict, host_cfg: Any, state_dir: str, now: datetime) -> Optional[str]:
+def decide(event: dict, host_cfg: Any, state_dir: str, now: datetime, cfg_problem: str = "") -> Optional[str]:
     """A deny reason, or None for no opinion. Reads the rate state but records nothing."""
-    return _decide(event, host_cfg, state_dir, now)[0]
+    return _decide(event, host_cfg, state_dir, now, cfg_problem)[0]
 
 
-def evaluate(event: dict, host_cfg: Any, state_dir: str, now: datetime) -> Optional[str]:
+def _lock(fd: int) -> bool:
+    """Take an exclusive ``flock`` on ``fd``, waiting at most ``LOCK_WAIT_SECONDS``. A blocking
+    wait could outlast the hook's timeout, and a timed-out hook would let the call through."""
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(LOCK_RETRY_SECONDS)
+
+
+def evaluate(event: dict, host_cfg: Any, state_dir: str, now: datetime, cfg_problem: str = "") -> Optional[str]:
     """``decide`` plus recording an allowed SMS, check and record under one exclusive lock."""
-    reason, record = _decide(event, host_cfg, state_dir, now)
+    reason, record = _decide(event, host_cfg, state_dir, now, cfg_problem)
     if reason or record is None:
         return reason
     state_dir = os.path.expanduser(state_dir)
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     fd = os.open(os.path.join(state_dir, "outbound.lock"), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not _lock(fd):
+            return ("the rate state is locked by another send (waited %gs), so this text is held; "
+                    "try again" % LOCK_WAIT_SECONDS)
         reason, record = _decide(event, host_cfg, state_dir, now)   # again, now that nobody races us
         if reason or record is None:
             return reason
@@ -388,11 +440,14 @@ def evaluate(event: dict, host_cfg: Any, state_dir: str, now: datetime) -> Optio
 
 
 def settings_entry(repo: str, config: str) -> dict:
-    """The user-settings ``hooks`` block; paths are shell-quoted and python runs isolated."""
+    """The user-settings ``hooks`` block; paths are shell-quoted and python runs isolated.
+    ``onFailure: block`` makes a timeout or a failure to start block the call (Claude Code
+    v2.1.295 or later); without it either would let the call through."""
     command = "python3 -I %s --config %s" % (
         shlex.quote(os.path.join(repo, "hooks", "outbound_guard.py")), shlex.quote(config))
     return {"hooks": {"PreToolUse": [{"matcher": "mcp__.*", "hooks": [{
-        "type": "command", "command": command, "timeout": 10}]}]}}
+        "type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECONDS,
+        "onFailure": "block"}]}]}}
 
 
 def _deny(reason: str) -> None:
@@ -414,14 +469,17 @@ def _run(argv) -> Optional[str]:
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         print(json.dumps(settings_entry(repo, args.config), indent=2))
         return None
-    cfg, _why = _load_config(args.config)
+    cfg, why = _load_config(args.config)
     event = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     if not isinstance(event, dict) or not isinstance(event.get("tool_name"), str):
         return "the call could not be read, so it is denied"
-    return evaluate(event, cfg, args.state_dir, datetime.now().astimezone())
+    return evaluate(event, cfg, args.state_dir, datetime.now().astimezone(), why)
 
 
 def main(argv=None) -> int:
+    if _IMPORT_ERROR:
+        _deny("outbound guard error: could not import notices/guard.py (%s); denied" % _IMPORT_ERROR)
+        return 0
     try:
         reason = _run(argv)
     except SystemExit as exc:

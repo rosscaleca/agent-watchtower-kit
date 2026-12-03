@@ -26,6 +26,7 @@ _SPEC_KEYS = frozenset({"client_id", "subject", "kind", "to", "cc", "approved", 
                         "meta", "findings", "findings_heading", "sections", "untrusted", "actions", "footer"})
 _CLIENT_ID = re.compile(r"\A[A-Za-z0-9._:-]{1,200}\Z")
 _ACK_KEYS = {"client_id", "subject", "to", "kind"}
+ACK_SUBJECT = "Received"   # a correspondent ack's subject is the correspondent prefix, then this
 
 
 class Refused(Exception):
@@ -191,8 +192,18 @@ def leak_text(subject, text_body, html_body):
     return "\n".join([subject, text_body, "\n".join(p.text)] + p.hrefs)
 
 
-def _lc(v):
-    return sorted(a.lower() for a in (v or []) if isinstance(a, str))
+_UNREADABLE = "\x00unreadable"   # never equal to a normalized address, so it always mismatches
+
+
+def _reported(v):
+    """The provider's reported addresses, normalized like the guard's (``Name <ADDR>`` -> ``addr``)
+    and sorted. Anything not one readable address (a non-string, a list in one string) becomes a
+    marker that never matches, so an odd report is "not verified", never silently dropped."""
+    if not v:                     # absent or empty: no addresses reported
+        return []
+    if not isinstance(v, list):
+        return [_UNREADABLE]
+    return sorted((guard.normalize_address(a) if isinstance(a, str) else None) or _UNREADABLE for a in v)
 
 
 def run(spec_path, seat, preview):
@@ -254,6 +265,9 @@ def run(spec_path, seat, preview):
                 % check.audience)
     if not spec["subject"].startswith(prefix):
         _refuse("subject must start with %r for the %s audience" % (prefix, check.audience))
+    if check.audience == "correspondent" and kind == "ack" and spec["subject"] != prefix + ACK_SUBJECT:
+        # Fixed like the body, so the subject cannot echo the request back.
+        _refuse("an ack to a correspondent must have the subject %r exactly" % (prefix + ACK_SUBJECT))
 
     if preview:                                                      # 7
         with open(preview, "w", encoding="utf-8") as f:
@@ -313,9 +327,9 @@ def run(spec_path, seat, preview):
         return _not_verified("the provider reported an error", mid, tail)
     if reply.get("status") != "sent":
         return _not_verified("status is %r, not 'sent'" % (reply.get("status"),), mid, tail)
-    if _lc(reply.get("to_addresses")) != sorted(check.to):
+    if _reported(reply.get("to_addresses")) != sorted(check.to):
         return _not_verified("to_addresses do not match the recipients", mid, tail)
-    if _lc(reply.get("cc_addresses")) != sorted(check.cc):
+    if _reported(reply.get("cc_addresses")) != sorted(check.cc):
         return _not_verified("cc_addresses do not match the recipients", mid, tail)
     try:                                                             # 11
         _append_log(log_path, [_now(), "sent", kind, check.audience, spec["client_id"], mid or "",

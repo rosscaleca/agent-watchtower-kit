@@ -35,7 +35,15 @@ EMAIL = re.compile(r"[A-Za-z0-9._%+'*-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 PHONE_LIKE = (re.compile(r"\+\d[\d\s().-]{7,}\d"),
               re.compile(r"\(\d{3}\)\s?\d{3}-\d{4}"),
               re.compile(r"\b\d{3}-\d{3}-\d{4}\b"))
-RESERVED_PHONE = re.compile(r"\+?1?[ -]?\(?555\)?[ -]?01\d\d")
+# Matched against ALL the digits of a phone-like string, never searched inside it, so a 555-01
+# run inside a longer real-looking number (+44 7555 012345) is not mistaken for a reserved one.
+# The invented forms: the kit's +1 555 01xx (optionally with three more digits, +1 555 0100 123),
+# and a North American 555-0100..0199 number with an area code, (202) 555-0142. Country code 1 only.
+RESERVED_PHONE = re.compile(r"1?55501\d{2}(?:\d{3})?|1?\d{3}55501\d{2}")
+
+
+def phone_is_reserved(s):
+    return RESERVED_PHONE.fullmatch(re.sub(r"\D", "", s)) is not None
 
 
 def email_is_reserved(addr):
@@ -56,7 +64,7 @@ def scan_text(text):
         for rx in PHONE_LIKE:
             for m in rx.finditer(line):
                 phones += 1
-                if not RESERVED_PHONE.search(m.group()):
+                if not phone_is_reserved(m.group()):
                     problems.append("%d: phone-like %r is not a 555-01xx number" % (n, m.group()))
     return problems, emails, phones
 
@@ -114,6 +122,32 @@ class ExamplesRender(unittest.TestCase):
                     html = f.read()
                 self.assertIn(load(spec_path)["title"], html)
         # A preview never sends and never logs.
+        self.assertFalse(os.path.exists(os.path.join(seat, "reports")))
+
+    def test_template_senders_allowlist_admits_a_client_ack(self):
+        # C1: the template's "## Allowlisted (intake-eligible)" heading must feed the client audience.
+        seat, _ = build_seat(self)
+        spec_path = os.path.join(seat, "ack.json")
+        with open(spec_path, "w", encoding="utf-8") as f:
+            json.dump({"client_id": "acme-ack-msg-0001", "kind": "ack", "to": ["lee@acme.example"],
+                       "subject": "[Acme project] Received: login page error",
+                       "intro": "Thank you. Your report is logged and in the team's queue."}, f)
+        # As shipped, the table holds only a placeholder: the refusal names the file and why.
+        rc, out, _ = self.preview(seat, spec_path)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("context/senders.md", out)
+        self.assertIn("no addresses", out)
+        senders = os.path.join(seat, "context", "senders.md")
+        with open(senders, encoding="utf-8") as f:
+            md = f.read()
+        self.assertIn("| <!-- addr --> |", md)
+        with open(senders, "w", encoding="utf-8") as f:
+            f.write(md.replace("| <!-- addr --> |", "| lee@acme.example |", 1))
+        rc, out, html_path = self.preview(seat, spec_path)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("preview: "), out)
+        with open(html_path, encoding="utf-8") as f:
+            self.assertIn("in the team&#x27;s queue", f.read())
         self.assertFalse(os.path.exists(os.path.join(seat, "reports")))
 
     def test_example_ids_and_kinds_follow_the_documented_form(self):
@@ -193,6 +227,21 @@ class ReservedNames(unittest.TestCase):
         problems, emails, phones = scan_text(good)
         self.assertEqual(problems, [])
         self.assertEqual((emails, phones), (5, 3))
+
+    def test_checker_needs_the_whole_number_to_be_reserved(self):
+        # A 555-01 run inside a longer, real-looking number is not a reserved number.
+        for bad in ("+44 7555 012345", "+44 7555 0123456", "+1 202 555 0142 99", "+15550100123456",
+                    "+7 202 555 0142", "(202) 555-0100 and +44 20 5550 1001"):
+            with self.subTest(number=bad):
+                problems, _, phones = scan_text(bad)
+                self.assertGreater(phones, 0)
+                self.assertTrue(problems, bad)
+        for good in ("+1 555 0100 123", "+15550100123", "+1 (202) 555-0142", "555-010-0123",
+                     "(555) 010-0123", "+1 555 0142"):
+            with self.subTest(number=good):
+                problems, _, phones = scan_text(good)
+                self.assertGreater(phones, 0)
+                self.assertEqual(problems, [], good)
 
     def test_examples_use_only_reserved_names(self):
         problems, seen = [], {"templates": 0, "docs": 0}

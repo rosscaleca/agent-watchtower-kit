@@ -59,7 +59,9 @@ The digest is the one standing outbound that needs no per-send word —
 {{OPERATOR}}'s word for it is this playbook. Recipients come only from
 `context/recipients.json`. A client copy, if {{OPERATOR}} wants one, is a
 separate send with `to` set to the `clients` addresses, the client prefix
-and its own `client_id`, and it must pass the leak check. Anything else
+and its own `client_id`, and it must pass the leak check. It leaves the
+notice ids out (no `client_id` in `meta` or the footer): an id's 8-digit
+date is a long number, which the leak check refuses. Anything else
 outbound stays draft-first.
 
 ## After sending

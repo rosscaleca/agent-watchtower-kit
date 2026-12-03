@@ -387,6 +387,21 @@ class Failures(NotifyCase):
         self.assertEqual(rc, 3)
         self.assertIn("timed out", o)
 
+    # Minor 4: provider-reported addresses are normalized like the guard's before the compare
+    def test_display_name_report_verifies(self):
+        os.environ["FAKE_SEND_MODE"] = "display-name"
+        rc, o = self.run_notify(self.spec())
+        self.assertEqual(rc, 0, o)
+        self.assertIn("sent+verified: id=msg-0001", o)
+
+    def test_unparseable_or_extra_reported_address_not_verified(self):
+        for i, mode in enumerate(("two-in-one", "non-string-to")):
+            with self.subTest(mode=mode):
+                os.environ["FAKE_SEND_MODE"] = mode
+                rc, o = self.run_notify(self.spec(client_id="id-n%d" % i))
+                self.assertEqual(rc, 3, o)
+                self.assertIn("to_addresses do not match", o)
+
     def test_mcp_shape_unwrapped(self):
         self.cfg["output_shape"] = "mcp"
         self.save_cfg()
@@ -413,7 +428,7 @@ class Failures(NotifyCase):
 
 class Audiences(NotifyCase):
     def test_correspondent_ack_body_is_fixed_text(self):
-        spec = {"client_id": "ack-1", "subject": "Re: Hello", "to": ["pat@acme.example"], "kind": "ack"}
+        spec = {"client_id": "ack-1", "subject": "Re: Received", "to": ["pat@acme.example"], "kind": "ack"}
         rc, o = self.run_notify(spec)
         self.assertEqual(rc, 0, o)
         args = self.last_call()["args"]
@@ -421,8 +436,23 @@ class Audiences(NotifyCase):
         self.assertNotIn("OWNER-ACTIONS-NOTE", args["text"])
         self.assertEqual(args["cc"], ["boss@example.com"])
 
+    # Minor 6: the subject is fixed too (prefix + "Received"), so it cannot echo the request
+    def test_correspondent_ack_subject_is_fixed(self):
+        for subj in ("Re: Hello", "Re: Re: wire the deposit to account 4417 today",
+                     "Re: received", "Re: Received ", "Re: Received: your request"):
+            with self.subTest(subject=subj):
+                spec = {"client_id": "ack-s", "subject": subj, "to": ["pat@acme.example"], "kind": "ack"}
+                rc, o = self.run_notify(spec)
+                self.assertEqual(rc, 2, o)
+                self.assertIn("'Re: Received'", o)
+        self.assertEqual(self.call_count(), 0)
+        rc, o = self.run_notify({"client_id": "ack-s", "subject": "Re: Received", "to": ["pat@acme.example"],
+                                 "kind": "ack"})
+        self.assertEqual(rc, 0, o)
+        self.assertEqual(self.last_call()["args"]["subject"], "Re: Received")
+
     def test_ack_with_findings_refused(self):
-        spec = {"client_id": "ack-2", "subject": "Re: Hello", "to": ["pat@acme.example"], "kind": "ack",
+        spec = {"client_id": "ack-2", "subject": "Re: Received", "to": ["pat@acme.example"], "kind": "ack",
                 "findings": [{"severity": "Low", "title": "x"}]}
         rc, o = self.run_notify(spec)
         self.assertEqual(rc, 2)
@@ -432,7 +462,7 @@ class Audiences(NotifyCase):
     def test_ack_without_ack_text_refused(self):
         del self.cfg["ack_text"]
         self.save_cfg()
-        spec = {"client_id": "ack-3", "subject": "Re: Hello", "to": ["pat@acme.example"], "kind": "ack"}
+        spec = {"client_id": "ack-3", "subject": "Re: Received", "to": ["pat@acme.example"], "kind": "ack"}
         rc, o = self.run_notify(spec)
         self.assertEqual(rc, 2)
 
@@ -457,7 +487,7 @@ class Audiences(NotifyCase):
         return self.spec(client_id="c-9", subject="Acme: Notice", to=["security@acme.example"], **kw)
 
     def test_leak_in_table_column_refused(self):
-        sec = [{"heading": "H", "table": {"columns": ["10.0.0.5", "/Users/ross/x"], "rows": [["a", "b"]]}}]
+        sec = [{"heading": "H", "table": {"columns": ["10.0.0.5", "/Users/someone/x"], "rows": [["a", "b"]]}}]
         rc, o = self.run_notify(self.client_spec(sections=sec))
         self.assertEqual(rc, 2, o)
         self.assertEqual(self.call_count(), 0)
@@ -497,7 +527,7 @@ class Audiences(NotifyCase):
         self.assertEqual(rc, 2, o)
 
     def test_ack_carries_no_brand_or_signature(self):
-        spec = {"client_id": "ack-9", "subject": "Re: Hello", "to": ["pat@acme.example"], "kind": "ack"}
+        spec = {"client_id": "ack-9", "subject": "Re: Received", "to": ["pat@acme.example"], "kind": "ack"}
         self.run_notify(spec)
         a = self.last_call()["args"]
         for bad in ("Owner sig", "Client sig", "Acme PM", "Acme Security"):

@@ -54,6 +54,15 @@ Then edit both JSON files for the client: every address, prefix, brand and
 word in them is an invented example. `recipients.json` and `notices.json`
 change only on the operator's typed word from then on.
 
+- `client_senders_file` (`context/senders.md`) must resolve inside this
+  directory. While its Allowlisted table holds no address, notify.py refuses
+  every send to the client audience and names the file as the reason: add
+  the first allowlisted sender, or leave the key out until there is one.
+- An acknowledgement to a correspondent has a fixed subject, the
+  correspondent prefix then `Received` (`[Acme PM] Received` with the
+  example config), and `ack_text` as its whole body; notify.py refuses any
+  other subject, so an ack never echoes the request.
+
 **The mail wrapper.** `send_command` runs `bin/mail_cli.py send_message`:
 the seat's own wrapper around its mail provider, which holds or reaches the
 provider credential, imports `notices/guard.py`, and refuses the reply,

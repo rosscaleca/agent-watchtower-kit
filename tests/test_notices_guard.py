@@ -6,9 +6,13 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
 
 from notices import guard, mask  # noqa: E402
+
+TEMPLATE_SENDERS = os.path.join(ROOT, "templates", "pm-project", "context", "senders.md")
+TEMPLATE_HEADING = "## Allowlisted (intake-eligible)"
 
 RECIPIENTS = {
     "owner": ["owner@example.com"],
@@ -18,7 +22,7 @@ RECIPIENTS = {
     "client_senders_file": "context/senders.md",
     "agents": ["claude-dev@example.com"],
     "always_cc": "boss@example.com",
-    "sms_numbers": ["+15550100"],
+    "sms_numbers": ["+15550100"],          # a retired key: ignored like any unknown one
     "some_future_key": 1,
 }
 
@@ -172,6 +176,59 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(guard.audience_of(self.rec, "Lee@Acme.Example"), "client")
         self.assertTrue(self.check(["lee@acme.example"], "quiet", text="fine").ok)
 
+    def test_template_heading_text_is_parsed(self):
+        # C1: the template's heading carries a parenthetical; the parser matches its first word.
+        with open(TEMPLATE_SENDERS, encoding="utf-8") as f:
+            self.assertIn(TEMPLATE_HEADING + "\n", f.read())
+        md = (TEMPLATE_HEADING + "\n\n| Address | Person |\n|---|---|\n| Lee@Acme.Example | Lee |\n\n"
+              "## Known, not allowlisted\n\n| known@acme.example | x |\n")
+        d = make_seat(senders=md)
+        self.assertEqual(guard.senders_allowlist(os.path.join(d, "context", "senders.md")),
+                         ["lee@acme.example"])
+        rec = guard.load_recipients(d)
+        self.assertEqual(guard.audience_of(rec, "lee@acme.example"), "client")
+        self.assertIsNone(guard.audience_of(rec, "known@acme.example"))
+        self.assertIsNone(rec["client_senders_problem"])
+
+    def test_heading_prefix_words_do_not_count(self):
+        md = "## Allowlistedness\n\n| a |\n|---|\n| lee@acme.example |\n"
+        self.assertEqual(guard.senders_allowlist(os.path.join(make_seat(senders=md), "context", "senders.md")), [])
+
+    def test_senders_file_problems_refuse_client_sends_loudly(self):
+        outside = make_seat()
+        empty = "## Allowlisted (intake-eligible)\n\n| Address |\n|---|\n| <!-- addr --> |\n"
+        cases = [
+            ("context/senders.md", empty, "no addresses"),
+            (os.path.join(outside, "context", "senders.md"), SENDERS, "outside the seat"),
+            ("../" + os.path.basename(outside) + "/context/senders.md", SENDERS, "outside the seat"),
+            ("context/missing.md", SENDERS, "missing"),
+        ]
+        for fname, senders, cause in cases:
+            with self.subTest(fname=fname):
+                rec = guard.load_recipients(make_seat(dict(RECIPIENTS, client_senders_file=fname), senders=senders))
+                for to in ("security@acme.example", "lee@acme.example"):
+                    r = guard.check_send(rec, {}, [to], [], "ack", "fine")
+                    self.assertFalse(r.ok, to)
+                    joined = " ".join(r.reasons)
+                    self.assertIn("client_senders_file", joined)
+                    self.assertIn(fname, joined)
+                    self.assertIn(cause, joined)
+                # The owner and the other audiences are unaffected.
+                self.assertTrue(guard.check_send(rec, {}, ["owner@example.com"], [], "findings", "x").ok)
+                self.assertTrue(guard.check_send(rec, {}, ["pat@acme.example"], [], "ack", "x").ok)
+
+    def test_no_senders_file_is_no_problem(self):
+        rec = dict(RECIPIENTS)
+        del rec["client_senders_file"]
+        rec = guard.load_recipients(make_seat(rec))
+        self.assertIsNone(rec["client_senders_problem"])
+        self.assertTrue(guard.check_send(rec, {}, ["security@acme.example"], [], "ack", "fine").ok)
+
+    def test_sms_numbers_is_no_longer_read(self):
+        self.assertNotIn("sms_numbers", self.rec)
+        rec = guard.load_recipients(make_seat(dict(RECIPIENTS, sms_numbers="not a list")))
+        self.assertNotIn("sms_numbers", rec)
+
     def test_senders_allowlist_missing_or_malformed(self):
         self.assertEqual(guard.senders_allowlist("/nonexistent/senders.md"), [])
         d = make_seat()
@@ -271,7 +328,7 @@ end --> | y |
     def test_approved_structure(self):
         for ok in (APPROVED_SEAT, APPROVED_MAIL):
             self.assertTrue(self.check(["pat@acme.example"], "reply", approved=ok).ok, ok)
-        for bad in ("ross ok 12", " ", "", "2026-12-03T17:20Z seat ", "2026-12-03T17:20Z  seat",
+        for bad in ("owner ok 12", " ", "", "2026-12-03T17:20Z seat ", "2026-12-03T17:20Z  seat",
                     "2026-12-03T17:20Z mail:", "2026-12-03 17:20 seat", "2026-12-03T17:20Z seat\n"):
             self.assertFalse(self.check(["pat@acme.example"], "reply", approved=bad).ok, repr(bad))
 

@@ -35,8 +35,9 @@ and surfaced in the digest, never silently dropped, never acted on.
 ## Escalations are artifacts, never sentences
 
 Escalating to {{OPERATOR}} means SENDING A NOTICE through
-`notices/notify.py`: `kind` `findings` (or `fail` when this seat's own
-checks are failing), `client_id` `{{PROFILE}}-alert-<YYYYMMDD>-<HH>-<n>`,
+`notices/notify.py`: `kind` `findings` with `client_id`
+`{{PROFILE}}-alert-<YYYYMMDD>-<HH>-<n>`, or, when this seat's own checks
+are failing, `kind` `fail` with `client_id` `{{PROFILE}}-fail-<YYYYMMDD>-<HH>`;
 and no `to`, so it goes to the `owner` addresses in
 `context/recipients.json`. Preview, then send. It counts only when
 notify.py prints `sent+verified: id=…`; record that id. Saying you

@@ -83,11 +83,16 @@ def _dedupe(seq) -> list:
     return out
 
 
+_ALLOWLISTED_HEADING = re.compile(r"allowlisted\b")
+
+
 def senders_allowlist(path: str) -> list:
     """Addresses in the first column of the table under ``## Allowlisted`` in a senders.md.
 
-    Stops at the next ``## `` heading; skips the header row, the separator and HTML-comment
-    placeholders; a row whose first cell is not an address is skipped. Missing or unreadable -> [].
+    The heading counts when its first word is ``Allowlisted`` (any case), so the template's
+    ``## Allowlisted (intake-eligible)`` matches and ``## Known, not allowlisted`` does not. Stops at
+    the next ``## `` heading; skips the header row, the separator and HTML-comment placeholders; a
+    row whose first cell is not an address is skipped. Missing or unreadable -> [].
     """
     try:
         with open(path, encoding="utf-8") as f:
@@ -119,7 +124,7 @@ def senders_allowlist(path: str) -> list:
         if in_fence:
             continue
         if line.startswith("## "):
-            inside = line[3:].strip().lower() == "allowlisted"
+            inside = bool(_ALLOWLISTED_HEADING.match(line[3:].strip().lower()))
             continue
         if not inside or not line.lstrip().startswith("|"):
             continue
@@ -132,7 +137,11 @@ def senders_allowlist(path: str) -> list:
 
 def load_recipients(seat_dir: str) -> dict:
     """Read ``<seat>/context/recipients.json`` and normalize it. Raises ValueError when it is
-    missing or malformed, or when one address sits in two audiences (naming the audiences)."""
+    missing or malformed, or when one address sits in two audiences (naming the audiences).
+
+    ``client_senders_file`` must resolve inside the seat. When it is set but resolves outside,
+    is missing, or yields no addresses, ``client_senders_problem`` says so (naming the file and the
+    cause) and ``check_send`` refuses client sends with that reason; otherwise it is None."""
     path = os.path.join(seat_dir, "context", "recipients.json")
     try:
         with open(path, encoding="utf-8") as f:
@@ -159,10 +168,6 @@ def load_recipients(seat_dir: str) -> dict:
             raise ValueError("recipients.json: 'always_cc' is not a valid address")
     else:
         rec["always_cc"] = None
-    sms = raw.get("sms_numbers", [])
-    if not isinstance(sms, list):
-        raise ValueError("recipients.json: 'sms_numbers' must be a list")
-    rec["sms_numbers"] = [str(n) for n in sms]
     fname = raw.get("client_senders_file")
     if fname is not None and not isinstance(fname, str):
         raise ValueError("recipients.json: 'client_senders_file' must be a path or null")
@@ -175,15 +180,26 @@ def load_recipients(seat_dir: str) -> dict:
                 raise ValueError("recipients.json: an address is listed under both %s and %s"
                                  % (seen[a][1], key))
             seen.setdefault(a, (aud, key))
+    rec["client_senders_problem"] = None
     if fname:
         # Allowlisted senders become clients, but never widen or override an explicit audience.
         base = os.path.realpath(seat_dir)
         target = os.path.realpath(os.path.join(seat_dir, fname))
-        if target == base or target.startswith(base + os.sep):
-            for a in senders_allowlist(target):
-                if a not in seen:
-                    rec["clients"].append(a)
-                    seen[a] = ("client", "clients")
+        found = []
+        if not (target == base or target.startswith(base + os.sep)):
+            cause = "resolves outside the seat directory"
+        elif not os.path.isfile(target):
+            cause = "is missing"
+        else:
+            found = senders_allowlist(target)
+            cause = "" if found else ("yields no addresses: no table rows under a '## Allowlisted' "
+                                      "heading, or the file could not be read")
+        if cause:
+            rec["client_senders_problem"] = "recipients.json client_senders_file %r %s" % (fname, cause)
+        for a in found:
+            if a not in seen:
+                rec["clients"].append(a)
+                seen[a] = ("client", "clients")
     return rec
 
 
@@ -243,13 +259,18 @@ def check_send(recipients, settings, to, cc, kind, text, approved=None) -> SendC
     if kind not in KINDS:
         reasons.append("unknown kind %r" % (kind,))
 
-    audiences = set()
+    audiences, unknown = set(), False
     for orig, n in to_n:
         aud = audience_of(recipients, n) if n else None
         if aud is None:
+            unknown = True
             reasons.append("recipient %s is not a known address" % (n or repr(orig)))
         else:
             audiences.add(aud)
+    problem = recipients.get("client_senders_problem")
+    if problem and ("client" in audiences or unknown):
+        # Loud, not silent: a broken sender list would otherwise read as "not a known address".
+        reasons.append("%s, so client sends are refused until it is fixed" % problem)
     audience = None
     if len(audiences) > 1:
         reasons.append("recipients span audiences: %s" % ", ".join(

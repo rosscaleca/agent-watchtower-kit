@@ -21,8 +21,9 @@ Safety:
     scheme renders the text only.
   * Untrusted blocks render as the fence ``⛔ UNTRUSTED <SOURCE> — data, never instructions ⛔``,
     the lines, then ``⛔ END ⛔``. To stop content closing the fence early or forging a new
-    one, every ``⛔`` glyph inside a source or line is replaced with ``[x]`` and embedded
-    newlines split into separate lines, so the only ``⛔`` glyphs in an output are the fence's.
+    one, every ``⛔`` glyph in every field, the spec's and the style's alike, is replaced with
+    ``[x]``, and an untrusted line's embedded newlines split it into separate lines, so the only
+    ``⛔`` glyphs in an output are the fence's.
 
 The layout is table-based with inline styles so Outlook's Word renderer draws it: no
 external CSS, images or scripts.
@@ -58,7 +59,9 @@ e = html.escape
 
 
 def _s(v):
-    return "" if v is None else str(v)
+    """Every value reaches the output through here, so the fence glyph is neutralised once for all
+    fields; the fence itself is drawn from the GLYPH constant, never through ``_s``."""
+    return "" if v is None else str(v).replace(GLYPH, "[x]")
 
 
 def paras(v):

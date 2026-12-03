@@ -1,6 +1,11 @@
 {
+  "allow": [],
   "deny": [
-    "mcp__sms-connector__delete_*"
+    "mcp__sms-connector__delete_*",
+    "mcp__mail-connector__reply_*",
+    "mcp__mail-connector__*forward*",
+    "mcp__mail-connector__*routing*",
+    "mcp__mail-connector__*draft*"
   ],
   "send": [
     {
