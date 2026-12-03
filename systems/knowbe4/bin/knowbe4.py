@@ -36,6 +36,8 @@ MAX_ATTEMPTS = 5
 MAX_BACKOFF = 30
 STATUSES = ("Passed", "Completed", "Past Due", "In Progress", "Not Started")
 DONE = ("Passed", "Completed")
+# Campaign statuses in the spec: Created, Enrolling, In Progress, Completed, Cancelled.
+ACTIVE_CAMPAIGN = ("Created", "Enrolling", "In Progress")
 # Extra query parameters per list endpoint. Campaigns return at most 10 rows without
 # exclude_percentages; enrollments carry campaign_id only with include_campaign_id.
 EXTRA_PARAMS = {"/v1/training/campaigns": {"exclude_percentages": "true"},
@@ -140,8 +142,11 @@ def get_json(path, cred, params=None):
 
 def fetch_all(path, cred):
     """Follow the cursor: the first request sends cursor=true, each response is an envelope
-    {"data": [...], "pagination": {"nextCursor": ...}}. Stops when nextCursor is missing or
-    empty, or data is empty. Capped at MAX_PAGES requests (an error, nothing written)."""
+    {"data": [...], "pagination": {"nextCursor": ...}}. The envelope and nextCursor were
+    observed on the live API (2026-12-03); KnowBe4's published spec declares bare arrays, so
+    a shape change must fail loudly: a non-envelope response, or a full page with no
+    nextCursor, is an error (nothing written). Stops when nextCursor is missing or empty, or
+    data is empty. Capped at MAX_PAGES requests (an error, nothing written)."""
     rows = []
     cursor = "true"
     for n in range(MAX_PAGES):
@@ -151,15 +156,26 @@ def fetch_all(path, cred):
         if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
             raise ApiError("GET %s failed: unexpected response shape (no data envelope)" % path)
         if not resp["data"]:
-            return rows
+            break
         rows.extend(resp["data"])
         pag = resp.get("pagination")
         cursor = pag.get("nextCursor") if isinstance(pag, dict) else None
         if cursor is None or cursor == "":
-            return rows
+            if len(resp["data"]) >= PER_PAGE:
+                raise ApiError("GET %s failed: full page with no nextCursor; the API's cursor "
+                               "field may have changed" % path)
+            break
         cursor = str(cursor)
         time.sleep(PAGE_PAUSE)
-    raise ApiError("GET %s failed: still returning rows after the %d-request cap" % (path, MAX_PAGES))
+    else:
+        raise ApiError("GET %s failed: still returning rows after the %d-request cap"
+                       % (path, MAX_PAGES))
+    if ("include_campaign_id" in EXTRA_PARAMS.get(path, {}) and rows
+            and not any(isinstance(r, dict) and r.get("campaign_id") is not None for r in rows)):
+        print("warning: %s returned no campaign_id on any row although include_campaign_id was "
+              "sent; the API may have changed. Matching falls back to campaign names." % path,
+              file=sys.stderr)
+    return rows
 
 
 def cmd_probe(args):
@@ -275,8 +291,12 @@ def summarize(campaigns, enrollments, today, names=False):
     rows = []
     for c in campaigns:
         end, start = day_of(c.get("end_date")), day_of(c.get("start_date"))
-        if end is not None and end < horizon:
-            continue  # no end date means open-ended: never dropped
+        if end is not None:
+            if end < horizon:
+                continue
+        elif (c.get("status") not in ACTIVE_CAMPAIGN and start is not None
+              and start < horizon):
+            continue  # no end date: kept only while active or started within the window
         cid = c.get("campaign_id")
         mine = (by_id.get(cid, []) if cid is not None else []) + by_name.get(c.get("name"), [])
         people = {}
