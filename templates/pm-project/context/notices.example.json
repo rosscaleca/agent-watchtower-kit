@@ -1,0 +1,21 @@
+{
+  "prefixes": {
+    "owner": "[Acme PM] ",
+    "correspondent": "[Acme PM] ",
+    "client": "[Acme project] ",
+    "agent": "[Acme PM] "
+  },
+  "brand": "Acme PM seat",
+  "signature": "Acme PM seat (automated). It recommends; you act.",
+  "actions_note": "Nothing here has been changed by the seat.",
+  "client_brand": "Acme project",
+  "client_signature": "The Acme project team",
+  "client_actions_note": "",
+  "ack_text": "Thank you, your message has been received. This is an automatic acknowledgement.",
+  "leak_patterns": ["\\bACME-INT-\\d+\\b"],
+  "leak_words": ["watchtower", "ledger"],
+  "send_command": ["python3", "-I", "bin/mail_cli.py", "send_message"],
+  "output_shape": "plain",
+  "send_input": "stdin",
+  "log": "reports/mail.tsv"
+}

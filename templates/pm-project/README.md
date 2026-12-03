@@ -22,6 +22,66 @@ grep -Ern --exclude=README.md '\{\{[A-Z_]+\}\}' ~/PM/<client>   # no live token 
 | `{{WORKER_MIRROR_COMMIT}}` | Full verified commit SHA carrying the three-rule mirror |
 | `{{WORKER_STARTUP_CHECK}}` | Exact passing check proving generated startup files match at that SHA |
 
+## What is in it
+
+| File | What it is |
+|---|---|
+| `CLAUDE.md` | The session's standing instructions |
+| `context/client.md` | Facts of the engagement: routing, humans, scope, worker evidence, log |
+| `context/senders.md` | The three sender tiers `client-intake` checks first |
+| `context/digest.md` | The morning digest: gather, compose, send through `notices/notify.py` |
+| `context/recipients.example.json` | Who the seat may mail, by audience, and the owner's always-cc ([outbound guards](../../docs/agent-email.md#outbound-guards)) |
+| `context/notices.example.json` | Subject prefixes, brand and signature, acknowledgement text, leak words, and the send command ([the seat's files](../../docs/notices.md#the-seats-files)) |
+| `context/alert.example.mail.json` | An example alert spec for the invented client Acme ([the alert](../../docs/notices.md#the-alert)) |
+| `context/digest.example.mail.json` | An example digest spec, sections in order ([the report](../../docs/notices.md#the-report)) |
+| `context/dashboard.md` | The dashboard refresh routine, off until asked for ([dashboards](../../docs/dashboards.md)) |
+| `context/sms.md` | SMS: off, and how the owner turns it on ([SMS rules](../../docs/agent-sms.md)) |
+| `settings.example.json` | Project permission deny rules, copied to `.claude/settings.json` ([below](#permission-settings)) |
+
+## Notices, recipients and settings
+
+Every mail the seat sends goes through `notices/notify.py`
+([notices](../../docs/notices.md)). After copying the directory:
+
+```sh
+cd ~/PM/<client>
+cp context/recipients.example.json context/recipients.json
+cp context/notices.example.json context/notices.json
+mkdir -p .claude && cp settings.example.json .claude/settings.json
+```
+
+Then edit both JSON files for the client: every address, prefix, brand and
+word in them is an invented example. `recipients.json` and `notices.json`
+change only on the operator's typed word from then on.
+
+**The mail wrapper.** `send_command` runs `bin/mail_cli.py send_message`:
+the seat's own wrapper around its mail provider, which holds or reaches the
+provider credential, imports `notices/guard.py`, and refuses the reply,
+forward, draft-send and routing verbs. The kit does not ship one; its
+contract is [the send command](../../docs/notices.md#the-send-command). If
+the wrapper lives elsewhere, change `send_command` and the deny rules below
+together.
+
+### Permission settings
+
+`settings.example.json` holds project-level `permissions.deny` rules:
+
+- direct Bash calls to the wrapper's send verbs (`send_message`,
+  `reply_to_message`, `forward_message`, `send_draft`), so the agent sends
+  only through `notices/notify.py`. notify.py runs the wrapper as its own
+  subprocess, which these rules do not reach;
+- Edit and Write on `context/recipients.json` and `context/notices.json`,
+  the files the guard takes its policy from.
+
+They are a second layer, not the boundary. A rule matches a command as
+written, so a differently spelled call gets past it, and Bash can still
+reach both files. The boundary is the wrapper holding the credential
+([outbound guards](../../docs/agent-email.md#outbound-guards)); the owner's
+always-cc makes what is sent seen. Sends through a connector (an SMS or mail
+tool) are guarded at host level, not here: `just outbound-guard <absolute
+path of the host config>` prints that block for `~/.claude/settings.json`
+([step zero](../../docs/agent-sms.md#step-zero-register-the-guard)).
+
 ## Prerequisites (fail the instantiation if any is missing)
 
 1. Watchtower installed and `{{PROFILE}}` configured — inbox id, Jira project,

@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(python3 -I bin/mail_cli.py send_message:*)",
+      "Bash(python3 -I bin/mail_cli.py reply_to_message:*)",
+      "Bash(python3 -I bin/mail_cli.py forward_message:*)",
+      "Bash(python3 -I bin/mail_cli.py send_draft:*)",
+      "Edit(/context/recipients.json)",
+      "Write(/context/recipients.json)",
+      "Edit(/context/notices.json)",
+      "Write(/context/notices.json)"
+    ]
+  }
+}

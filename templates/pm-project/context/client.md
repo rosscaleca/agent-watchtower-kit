@@ -10,7 +10,9 @@ read from here. Dates absolute, never "last week".
   routing key; mail to any other address is not this client's traffic.
 - Jira: `{{JIRA_SITE}}`, project `{{JIRA_PROJECT}}`. Board conventions:
   <!-- columns, definition of done, label taxonomy — fill at intake -->
-- Digest recipients: <!-- addresses, set by {{OPERATOR}} — digest.md sends here -->
+- Digest recipients: the `owner` addresses in `context/recipients.json`
+  (a client copy, if wanted, goes to its `clients` addresses), set by
+  {{OPERATOR}}'s typed word — `digest.md` sends only through notify.py.
 
 ## Humans
 
