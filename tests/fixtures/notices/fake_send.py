@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Fake provider send command for notify tests. Mode comes from FAKE_SEND_MODE; every call's JSON
+argument is appended as one line to the file named by FAKE_SEND_CALLS."""
+import json
+import os
+import sys
+import time
+
+args = json.loads(sys.argv[-1])
+calls = os.environ.get("FAKE_SEND_CALLS")
+if calls:
+    with open(calls, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"args": args, "cwd": os.getcwd()}) + "\n")
+mode = os.environ.get("FAKE_SEND_MODE", "sent-ok")
+reply = {"id": "msg-0001", "status": "sent", "to_addresses": [a.upper() for a in args["to"]],
+         "cc_addresses": args.get("cc", []), "from_address": "seat@example.com",
+         "timestamp": "2026-12-03T10:00:00Z"}
+if mode == "status-failed":
+    reply["status"] = "failed"
+elif mode == "cc-mismatch":
+    reply["cc_addresses"] = []
+elif mode == "nonzero-exit":
+    print(json.dumps({"id": "msg-0009"}))
+    sys.exit(1)
+elif mode == "sleep":
+    time.sleep(30)
+if mode in ("mcp-wrapped", "mcp-error"):
+    print(json.dumps({"content": [{"type": "text", "text": json.dumps(reply)}], "isError": mode == "mcp-error"}))
+else:
+    print(json.dumps(reply))
