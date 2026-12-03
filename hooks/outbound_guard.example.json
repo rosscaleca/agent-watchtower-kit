@@ -1,0 +1,23 @@
+{
+  "deny": [
+    "mcp__sms-connector__delete_*"
+  ],
+  "send": [
+    {
+      "tool": "mcp__sms-connector__send_message",
+      "channel": "sms",
+      "to_fields": ["to", "recipients"],
+      "text_fields": ["text", "body"]
+    },
+    {
+      "tool": "mcp__mail-connector__send_email",
+      "channel": "email",
+      "to_fields": ["to"],
+      "text_fields": ["body"]
+    }
+  ],
+  "seats": {
+    "/Users/you/Development/acme": "/Users/you/Development/acme/seat",
+    "/home/you/projects/acme-two": "/home/you/projects/acme-two/seat"
+  }
+}

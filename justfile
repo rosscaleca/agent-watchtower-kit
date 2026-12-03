@@ -132,6 +132,34 @@ hook profile:
     echo 'it. To serve only sessions in the seat project, set the session roots too (this'
     echo 'host only; opt-in): just session-roots {{profile}} <absolute project root> ...'
 
+# Print the PreToolUse settings.json block for the outbound-send guard: `just outbound-guard /Users/you/.config/watchtower/outbound.json`
+outbound-guard config:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{config}}" in
+        /*) ;;
+        *) echo "refusing a relative config path: {{config}} (just runs recipes from the Watchtower checkout, so it would resolve there, not where you are; pass an absolute path)" >&2; exit 1 ;;
+    esac
+    echo 'Add to ~/.claude/settings.json (merge into any existing "hooks" object):'
+    echo ''
+    python3 - "{{repo}}" "{{config}}" <<'EOF'
+    import json, sys
+    repo, config = sys.argv[1], sys.argv[2]
+    entry = {"hooks": {"PreToolUse": [{"matcher": "mcp__.*", "hooks": [{
+        "type": "command",
+        "command": "python3 %s/hooks/outbound_guard.py --config %s" % (repo, config),
+        "timeout": 10}]}]}}
+    print(json.dumps(entry, indent=2))
+    EOF
+    echo ''
+    echo 'Belt and braces: also deny the sending tool outright wherever no session should send,'
+    echo 'in the same file (placeholder name; real tool names come from the seat'"'"'s connector):'
+    echo ''
+    echo '  {"permissions": {"deny": ["mcp__sms-connector__send_message"]}}'
+    echo ''
+    echo 'The config shape is in {{repo}}/hooks/outbound_guard.example.json. The guard fails CLOSED:'
+    echo 'an unreadable config denies send-shaped tools. SMS stays off until a seat enables it.'
+
 # Opt-in, this host only: the project roots whose sessions a profile's Stop hook serves; any other session's hook does nothing. `just session-roots acme ~/Development/acme` sets (absolute paths only), no roots shows, `--clear` removes
 [no-cd]
 [positional-arguments]
