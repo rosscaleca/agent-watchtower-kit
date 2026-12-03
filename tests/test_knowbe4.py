@@ -8,6 +8,7 @@ All data is invented.
 Run: `just test` (or `python3 -m unittest discover -s tests`).
 """
 import contextlib
+import email
 import io
 import json
 import os
@@ -16,6 +17,8 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
+import urllib.response
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -26,7 +29,7 @@ import knowbe4  # noqa: E402
 KEY = "KB4-SECRET-KEY-0123456789abcdef"
 PAT = {"id": 1, "first_name": "Pat", "last_name": "Lee", "email": "pat.lee@acme.example"}
 SAM = {"id": 2, "first_name": "Sam", "last_name": "Ortiz", "email": "sam.ortiz@acme.example"}
-ACCOUNT = {"name": "Acme Example", "subscription_level": "Platinum",
+ACCOUNT = {"name": "Acme Example", "subscription_level": "ExamplePlan",
            "number_of_seats": 25, "current_risk_score": 21.5}
 
 
@@ -75,7 +78,7 @@ class Base(unittest.TestCase):
     def run_cli(self, *argv, responses=None):
         """Run main() with urlopen patched; returns (code, stdout, stderr, urlopen mock)."""
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch("urllib.request.urlopen", side_effect=responses or []) as uo, \
+        with mock.patch("urllib.request.urlopen", side_effect=[] if responses is None else responses) as uo, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = knowbe4.main(list(argv))
         return code, out.getvalue(), err.getvalue(), uo
@@ -95,13 +98,33 @@ class Paging(Base):
         self.assertEqual(len(rows), 14)
         self.assertEqual(uo.call_count, 3)
 
-    def test_caps_at_200_pages(self):
+    def test_caps_at_200_pages_as_an_error(self):
         with mock.patch("urllib.request.urlopen",
-                        side_effect=lambda *a, **k: FakeResp([{"n": 1}])) as uo, \
-                contextlib.redirect_stderr(io.StringIO()):
-            rows = knowbe4.fetch_all("/v1/training/enrollments", knowbe4.load_cred())
+                        side_effect=lambda *a, **k: FakeResp([{"n": 1}])) as uo:
+            with self.assertRaises(knowbe4.ApiError):
+                knowbe4.fetch_all("/v1/training/enrollments", knowbe4.load_cred())
         self.assertEqual(uo.call_count, 200)
-        self.assertEqual(len(rows), 200)
+
+    def test_cli_cap_exits_1_and_pull_writes_nothing(self):
+        out_dir = os.path.join(self.tmp.name, "pulls")
+        code, out, err, uo = self.run_cli("pull", "--out", out_dir,
+                                          responses=lambda *a, **k: FakeResp([{"n": 1}]))
+        self.assertEqual(code, 1)
+        self.assertIn("cap", err)
+        self.assertEqual(uo.call_count, 200)
+        self.assertFalse(os.path.exists(out_dir))
+        self.assert_no_key(out, err)
+
+    def test_cli_pull_pages_past_short_pages_until_empty(self):
+        out_dir = os.path.join(self.tmp.name, "pulls")
+        p1 = [{"campaign_id": i, "name": "C%d" % i} for i in range(10)]
+        p2 = [{"campaign_id": 10, "name": "C10"}]
+        code, out, err, uo = self.run_cli("pull", "--out", out_dir, responses=[
+            FakeResp(p1), FakeResp(p2), FakeResp([]), FakeResp([enr(PAT, "C1", "A", "Passed")]),
+            FakeResp([])])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(uo.call_count, 5)
+        self.assertIn("campaigns: 11", out)
 
     def test_requests_per_page_500_and_incrementing_page(self):
         with mock.patch("urllib.request.urlopen",
@@ -133,7 +156,7 @@ class Requests(Base):
         code, out, err, _ = self.run_cli("probe", responses=[FakeResp(ACCOUNT)])
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(),
-                         "ok: account=Acme Example plan=Platinum seats=25 risk_score=21.5")
+                         "ok: account=Acme Example plan=ExamplePlan seats=25 risk_score=21.5")
 
     def test_429_retries_then_succeeds(self):
         code, out, _, uo = self.run_cli("probe", responses=[http_error(429), http_error(429),
@@ -143,10 +166,46 @@ class Requests(Base):
         self.assertTrue(self.sleep.called)
         self.assertIn("ok: account=Acme Example", out)
 
+    def test_retry_after_nan_negative_and_huge_are_safe(self):
+        for val, expect in (("nan", 1), ("-5", 0.0), ("inf", 1), ("999999", knowbe4.MAX_BACKOFF),
+                            ("abc", 1)):
+            self.sleep.reset_mock()
+            e = urllib.error.HTTPError("https://us.api.knowbe4.com/v1/x", 429, "x",
+                                       {"Retry-After": val}, io.BytesIO(b""))
+            code, out, err, _ = self.run_cli("probe", responses=[e, FakeResp(ACCOUNT)])
+            self.assertEqual(code, 0, val)
+            self.assertNotIn("Traceback", err)
+            self.sleep.assert_called_once_with(expect)
+
+    def test_redirect_handler_refuses_and_does_not_follow(self):
+        calls = []
+
+        class Fake(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                calls.append(req.full_url)
+                hdrs = email.message_from_string("Location: http://evil.example/x\n")
+                resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, 302)
+                resp.msg = "Found"
+                return resp
+
+        opener = knowbe4.build_opener(Fake)
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            opener.open("http://us.api.knowbe4.com/v1/account")
+        cm.exception.close()
+        self.assertEqual(cm.exception.code, 302)
+        self.assertEqual(calls, ["http://us.api.knowbe4.com/v1/account"])
+
+    def test_redirect_status_is_exit_1_naming_path_only(self):
+        code, out, err, _ = self.run_cli("probe", responses=[http_error(302)])
+        self.assertEqual(code, 1)
+        self.assertIn("/v1/account", err)
+        self.assert_no_key(out, err)
+
     def test_429_forever_exits_1(self):
-        code, out, err, _ = self.run_cli("probe", responses=[http_error(429)] * 10)
+        code, out, err, uo = self.run_cli("probe", responses=[http_error(429)] * 10)
         self.assertEqual(code, 1)
         self.assertIn("429", err)
+        self.assertEqual(uo.call_count, knowbe4.MAX_ATTEMPTS)
 
     def test_non_429_error_exits_1_names_path_and_status_not_key(self):
         code, out, err, uo = self.run_cli("probe", responses=[http_error(500)])
@@ -187,6 +246,13 @@ class Credentials(Base):
             self.assertEqual(uo.call_count, 0)
             self.assertIn("600", err)
             self.assert_no_key(out, err)
+
+    def test_symlink_to_0600_file_is_accepted(self):
+        link = os.path.join(self.tmp.name, "link.json")
+        os.symlink(self.cred, link)
+        with mock.patch.dict(os.environ, {"KNOWBE4_CRED": link}):
+            code, out, err, _ = self.run_cli("probe", responses=[FakeResp(ACCOUNT)])
+        self.assertEqual(code, 0, err)
 
     def test_missing_cred_or_key_is_exit_2(self):
         os.remove(self.cred)
@@ -264,6 +330,48 @@ class Pull(Base):
         self.assertIn("/v1/training/campaigns", err)
         self.assertIn("403", err)
         self.assert_no_key(out, err)
+        self.assertFalse(os.path.exists(self.out_dir))
+
+    def test_pull_write_failure_is_clean_exit_1(self):
+        blocker = os.path.join(self.tmp.name, "afile")
+        with open(blocker, "w") as f:
+            f.write("x")
+        code, out, err, _ = self.run_cli("pull", "--out", os.path.join(blocker, "sub"),
+                                         responses=[FakeResp([]), FakeResp([]),
+                                                    FakeResp([]), FakeResp([])])
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+        self.assertNotIn("Traceback", err)
+        self.assert_no_key(out, err)
+
+    def test_pull_modes_under_permissive_umask_and_existing_loose_file(self):
+        out_dir = os.path.join(self.tmp.name, "a", "b", "pulls")
+        day = knowbe4.datetime.now(knowbe4.timezone.utc).strftime("%Y-%m-%d")
+        old = os.umask(0)
+        self.addCleanup(os.umask, old)
+        os.makedirs(os.path.join(out_dir, day), mode=0o755)
+        loose = os.path.join(out_dir, day, "enrollments.json")
+        with open(loose, "w") as f:
+            f.write("[]")
+        os.chmod(loose, 0o644)
+        code, _, err, _ = self.run_cli("pull", "--out", out_dir, responses=[
+            FakeResp([]), FakeResp([enr(PAT, "C", "A", "Passed")]), FakeResp([]), FakeResp([])])
+        self.assertEqual(code, 0, err)
+        d = os.path.join(out_dir, day)
+        self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(loose).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, "campaigns.json")).st_mode), 0o600)
+
+    def test_created_directories_are_0700_under_umask_0(self):
+        out_dir = os.path.join(self.tmp.name, "a", "b", "pulls")
+        old = os.umask(0)
+        self.addCleanup(os.umask, old)
+        code, _, err, _ = self.run_cli("pull", "--out", out_dir, responses=[
+            FakeResp([]), FakeResp([]), FakeResp([]), FakeResp([])])
+        self.assertEqual(code, 0, err)
+        for sub in ("a", "a/b", "a/b/pulls"):
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.tmp.name, sub)).st_mode),
+                             0o700, sub)
 
     def test_pull_requires_out(self):
         code, _, _, _ = self.run_cli("pull")
@@ -342,6 +450,31 @@ class Summary(Base):
         s, _ = self.summary(self.CAMPS, enrs, "--names")
         g = s["past_due_modules"][0]
         self.assertEqual(g["names"], ["Pat Lee <pat.lee@acme.example>"])
+
+    def test_missing_user_rows_are_not_merged_into_one_person(self):
+        rows = [dict(enr(PAT, "Fall 2026", "A", "Past Due"), user=None, enrollment_id=10),
+                dict(enr(PAT, "Fall 2026", "A", "Past Due"), enrollment_id=11),
+                dict(enr(PAT, "Fall 2026", "A", "Past Due"), user="oops", enrollment_id=12)]
+        for r in rows[1:2]:
+            r.pop("user")
+        s, out = self.summary(self.CAMPS, rows, "--names")
+        self.assertEqual(s["campaigns"][0]["people"], 3)
+        self.assertEqual(s["past_due_modules"][0]["people"], 3)
+        self.assertEqual(s["past_due_modules"][0]["names"], ["(unknown)"] * 3)
+        self.assertNotIn("None", out)
+
+    def test_missing_user_without_enrollment_id_still_distinct(self):
+        rows = [{"campaign_name": "Fall 2026", "module_name": "A", "status": "Past Due"},
+                {"campaign_name": "Fall 2026", "module_name": "A", "status": "Past Due"}]
+        s, _ = self.summary(self.CAMPS, rows)
+        self.assertEqual(s["past_due_modules"][0]["people"], 2)
+
+    def test_non_dict_rows_and_missing_campaign_name_tolerated(self):
+        rows = ["junk", None, 5, {"status": "Past Due", "module_name": "A", "user": PAT},
+                enr(PAT, "Fall 2026", "A", "Passed")]
+        s, _ = self.summary(self.CAMPS + ["junk", None], rows)
+        self.assertEqual(s["past_due_modules"][0]["campaign"], None)
+        self.assertEqual(s["campaigns"][0]["completed"], 1)
 
     def test_summary_missing_dir_is_exit_2(self):
         code, _, _, _ = self.run_cli("summary", os.path.join(self.tmp.name, "nope"))

@@ -7,9 +7,9 @@ A Watchtower session watches two kinds of systems:
   status pages (every 5 minutes) are polled too. Each daemon wakes the session with one line per
   event.
 - **Systems the session reads on a schedule:** Microsoft 365, Datadog (and AWS through it),
-  ESET PROTECT, and KnowBe4 security-awareness training. The `schedule` source wakes the session every hour. The session runs its check,
-  judges what it finds, and reports: an alert for anything serious, a daily digest for the
-  rest.
+  ESET PROTECT, and KnowBe4 security-awareness training. The `schedule` source wakes the
+  session every hour. The session runs its check, judges what it finds, and reports: an alert
+  for anything serious, a daily digest for the rest.
 
 Access is **read-only** everywhere. The session recommends, and the client's admin makes every
 change.

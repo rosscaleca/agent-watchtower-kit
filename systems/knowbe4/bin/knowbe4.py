@@ -14,6 +14,7 @@ Run it as `python3 -I knowbe4.py ...`.
 """
 import argparse
 import json
+import math
 import os
 import stat
 import sys
@@ -75,11 +76,34 @@ def load_cred():
     return {"api_key": key.strip(), "region": region}
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: a Location header must never carry the Bearer key off-host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def build_opener(*handlers):
+    return urllib.request.build_opener(NoRedirect, *handlers)
+
+
+def retry_wait(retry_after, attempt):
+    """Seconds to wait after a 429: Retry-After if finite, else exponential; clamped."""
+    try:
+        wait = float(retry_after)
+    except (TypeError, ValueError):
+        wait = float("nan")
+    if not math.isfinite(wait):
+        wait = 2 ** attempt
+    return max(0.0, min(wait, MAX_BACKOFF))
+
+
 def get_json(path, cred, params=None):
     """One GET against the Reporting API; retries HTTP 429 with backoff."""
     url = "https://%s.api.knowbe4.com%s" % (cred["region"], path)
     if params:
         url += "?" + "&".join("%s=%s" % kv for kv in params.items())
+    urllib.request.install_opener(build_opener())
     for attempt in range(MAX_ATTEMPTS):
         req = urllib.request.Request(url, method="GET", headers={
             "Authorization": "Bearer " + cred["api_key"],
@@ -92,11 +116,7 @@ def get_json(path, cred, params=None):
             retry_after = e.headers.get("Retry-After") if getattr(e, "headers", None) else None
             e.close()
             if status == 429 and attempt < MAX_ATTEMPTS - 1:
-                try:
-                    wait = min(float(retry_after), MAX_BACKOFF)
-                except (TypeError, ValueError):
-                    wait = min(2 ** attempt, MAX_BACKOFF)
-                time.sleep(wait)
+                time.sleep(retry_wait(retry_after, attempt))
                 continue
             raise ApiError("GET %s failed: HTTP %d" % (path, status))
         except urllib.error.URLError:
@@ -118,8 +138,7 @@ def fetch_all(path, cred):
             return rows
         rows.extend(batch)
         time.sleep(PAGE_PAUSE)
-    print("warning: %s stopped at the %d-page cap" % (path, MAX_PAGES), file=sys.stderr)
-    return rows
+    raise ApiError("GET %s failed: still returning rows after the %d-page cap" % (path, MAX_PAGES))
 
 
 def cmd_probe(args):
@@ -132,11 +151,39 @@ def cmd_probe(args):
     return 0
 
 
+def mkdir_private(path):
+    """Create path and any missing parents, each at mode 0700 whatever the umask."""
+    path = os.path.abspath(path)
+    missing = []
+    while not os.path.isdir(path):
+        missing.append(path)
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    for d in reversed(missing):
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            continue
+        os.chmod(d, 0o700)
+
+
 def write_private(path, obj):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(obj, f, indent=1)
-    os.chmod(path, 0o600)
+    """Write via a 0600 temp file and rename, so no looser file ever holds the data."""
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def cmd_pull(args):
@@ -145,10 +192,13 @@ def cmd_pull(args):
     enrollments = fetch_all("/v1/training/enrollments", cred)
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     out = os.path.join(os.path.abspath(os.path.expanduser(args.out)), day)
-    os.makedirs(out, mode=0o700, exist_ok=True)
-    os.chmod(out, 0o700)
-    write_private(os.path.join(out, "campaigns.json"), campaigns)
-    write_private(os.path.join(out, "enrollments.json"), enrollments)
+    try:
+        mkdir_private(out)
+        os.chmod(out, 0o700)
+        write_private(os.path.join(out, "campaigns.json"), campaigns)
+        write_private(os.path.join(out, "enrollments.json"), enrollments)
+    except OSError as e:
+        raise ApiError("could not write the pull to %s: %s" % (out, e.strerror or "I/O error"))
     hist = Counter(e.get("status") or "unknown" for e in enrollments)
     print("campaigns: %d" % len(campaigns))
     print("enrollments: %d" % len(enrollments))
@@ -165,12 +215,17 @@ def day_of(value):
         return None
 
 
-def person(e):
-    u = e.get("user") or {}
-    return u.get("email") or str(u.get("id")), u
+def person(e, n):
+    """(key, user dict or None). A row with no usable user is its own person, never merged."""
+    u = e.get("user")
+    if isinstance(u, dict) and (u.get("email") or u.get("id") is not None):
+        return str(u.get("email") or u.get("id")), u
+    return "unknown-%s-%d" % (e.get("enrollment_id"), n), None
 
 
 def label(u):
+    if u is None:
+        return "(unknown)"
     name = ("%s %s" % (u.get("first_name", ""), u.get("last_name", ""))).strip()
     return "%s <%s>" % (name, u.get("email")) if u.get("email") else name
 
@@ -188,6 +243,8 @@ def load_pull(d):
 
 def summarize(campaigns, enrollments, today, names=False):
     horizon = today - timedelta(days=365)
+    campaigns = [c for c in campaigns if isinstance(c, dict)]
+    enrollments = [e for e in enrollments if isinstance(e, dict)]
     by_campaign = {}
     for e in enrollments:
         by_campaign.setdefault(e.get("campaign_name"), []).append(e)
@@ -197,8 +254,8 @@ def summarize(campaigns, enrollments, today, names=False):
         if (end or start or today) < horizon:
             continue
         people = {}
-        for e in by_campaign.get(c.get("name"), []):
-            people.setdefault(person(e)[0], []).append(e.get("status"))
+        for n, e in enumerate(by_campaign.get(c.get("name"), [])):
+            people.setdefault(person(e, n)[0], []).append(e.get("status"))
         row = {"campaign": c.get("name"), "start": start.isoformat() if start else None,
                "end": end.isoformat() if end else None, "people": len(people),
                "completed": 0, "past_due": 0, "in_progress": 0, "not_started": 0}
@@ -213,12 +270,12 @@ def summarize(campaigns, enrollments, today, names=False):
                 row["not_started"] += 1
         rows.append(row)
     groups = {}
-    for e in enrollments:
+    for n, e in enumerate(enrollments):
         if e.get("status") != "Past Due":
             continue
         g = groups.setdefault((e.get("campaign_name"), e.get("module_name")),
                               {"people": {}, "assigned": None})
-        key, u = person(e)
+        key, u = person(e, n)
         g["people"][key] = label(u)
         d = day_of(e.get("enrollment_date"))
         if d and (g["assigned"] is None or d < g["assigned"]):

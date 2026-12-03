@@ -24,9 +24,8 @@ Per-person phish-prone results are sensitive: they go to the owner's private dig
 ## Access
 
 A **Reporting API key** only, created by the account admin in the KnowBe4 console:
-**Account Settings → API → Reporting API**. It is read-only. Which plans include the API varies,
-so check that Account Settings → API shows the Reporting API; if it doesn't, the plan doesn't
-include it.
+**Account Settings → API → Reporting API**. It is read-only. Check that Account Settings → API shows
+the Reporting API.
 
 Don't use the other KnowBe4 interfaces:
 
@@ -76,7 +75,7 @@ The scale is the kit's. Nothing here is **Critical** by itself.
 |---|---|
 | The current campaign's completion; new campaigns; passed counts | **Routine** |
 | Anyone not finished 3 days before the current campaign's end date | **Needs attention** |
-| Any `Past Due` enrollment (name the module and how long it has been overdue) | **Needs attention** |
+| Any `Past Due` enrollment (name the module and the days since it was assigned) | **Needs attention** |
 | A person in the directory with no enrollments at all (when the seat can compare) | **Needs attention** |
 | The daily pull failing 2 days running | **Needs attention** |
 
