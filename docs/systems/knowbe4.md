@@ -99,19 +99,30 @@ The scale is the kit's. Nothing here is **Critical** by itself.
 - **`GET /v1/training/campaigns` returns at most 10 rows unless `exclude_percentages=true` is
   sent.** With it, all campaigns come back in one page. The script always sends it.
 - **Paging is by cursor, not `page`** (KnowBe4 deprecates `page` in November 2026). The first
-  request sends `cursor=true` and `per_page=500`; the response is an envelope,
-  `{"data": [...], "pagination": {"nextCursor": "…"}}`, and the next request sends
-  `cursor=<nextCursor>`. The script stops when `nextCursor` is missing or empty, or `data` is
-  empty, and treats a response without the envelope as an error. It is capped at 200 requests; hitting the
-  cap is an error and nothing is written.
+  request sends `cursor=true` and `per_page=500`, and the next sends `cursor=<nextCursor>`. The
+  published spec says only "set `cursor=0` or `cursor=true` in your first request" and declares
+  both list endpoints' bodies as bare arrays. The response envelope,
+  `{"data": [...], "pagination": {"perPage": …, "nextCursor": "…"}}`, and `nextCursor` itself
+  were **observed on the live Reporting API on 2026-12-03 and are not in the published spec**.
+  So the script fails loudly if the shape changes, and an owner can tell: a response that is
+  not the envelope (a bare list included) is an error, and so is a page that comes back full
+  (`per_page` rows) with no `nextCursor`, which would otherwise silently cut enrollments at the
+  page size (or, rarely, the data really is exactly `per_page` rows; check before trusting a partial pull). Either way it exits 1 naming the path and writes nothing. The script stops when
+  `nextCursor` is missing or empty on a short page, or `data` is empty. It is capped at 200
+  requests; hitting the cap is an error and nothing is written.
 - **Campaign names are free text, the date in a name can be wrong** (for example "2031.04" on a
   campaign that started in 2030), **and names repeat** ("Annual Training" every year). Use
   `start_date` and `end_date`, not the name, and match enrollments to campaigns by
-  `campaign_id` (the script sends `include_campaign_id=true` on enrollments). It falls back to
-  the name only for an enrollment that has no id.
+  `campaign_id`. The script sends `include_campaign_id=true` on enrollments; the `campaign_id`
+  field on an enrollment was **observed on the live API on 2026-12-03 and is not in the
+  published spec's Enrollment schema**. It falls back to the name only for an enrollment that
+  has no id. If no enrollment in a pull carries a `campaign_id`, `pull` warns once on stderr
+  that matching falls back to campaign names (once per run, not once ever), so a change in the API is visible.
 - **Old leftover `Past Due` modules can sit for years.** Report them once with their age, and
   let the owner decide whether to finish or remove them.
 - **An enrollment's campaign may not be in the campaigns list** (deleted or archived campaigns).
   Tolerate the gap.
-- **A campaign with no end date** is treated as open-ended and always appears in the per-campaign
-  rows, however long ago it started.
+- **A campaign with no end date** appears in the per-campaign rows only while its `status` is
+  `Created`, `Enrolling` or `In Progress`, or when it started within the 12-month window, or when its start date can't be read, since the script can't show it's old. An old
+  campaign with no end date that is `Completed` or `Cancelled` is dropped. (Spec statuses:
+  Created, Enrolling, In Progress, Completed, Cancelled.)

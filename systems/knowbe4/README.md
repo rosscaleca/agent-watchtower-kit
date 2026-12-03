@@ -8,7 +8,7 @@ signals and privacy rules are in [docs/systems/knowbe4.md](../../docs/systems/kn
 |---|---|
 | `knowbe4.py probe` | One `GET /v1/account`. Prints `ok: account=… plan=… seats=… risk_score=…`. |
 | `knowbe4.py pull --out <dir>` | Saves campaigns and enrollments to `<dir>/<UTC date>/` (files mode 600, directory 700). Prints counts and the status histogram only. |
-| `knowbe4.py summary <pull dir> [--names]` | Prints JSON: per-campaign counts for the last 12 months, and past-due modules grouped by campaign and module. `--names` adds the people. |
+| `knowbe4.py summary <pull dir> [--names]` | Prints JSON: per-campaign counts for campaigns that ended in the last 12 months or are still active (no end date, active status or a recent start), and past-due modules grouped by campaign and module. `--names` adds the people. |
 
 Run it as `python3 -I <seat>/bin/knowbe4.py …`. Exit codes: 0 ok, 1 API or network error, 2
 usage or credential problem. The key file is `$KNOWBE4_CRED`, else

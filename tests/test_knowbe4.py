@@ -163,6 +163,56 @@ class Paging(Base):
                 self.fetch("/v1/training/campaigns", [FakeResp(bad)])
             self.assertIn("/v1/training/campaigns", str(cm.exception))
 
+    def test_bare_list_is_an_error_not_a_single_page(self):
+        with self.assertRaises(knowbe4.ApiError) as cm:
+            self.fetch("/v1/training/enrollments", [FakeResp([{"n": 1}])])
+        self.assertIn("/v1/training/enrollments", str(cm.exception))
+
+    def test_full_page_with_no_next_cursor_is_an_error(self):
+        full = [{"n": i} for i in range(knowbe4.PER_PAGE)]
+        for resp in (env(full, None), env(full, ""),
+                     {"data": full, "pagination": {"perPage": 500}}, {"data": full}):
+            with self.assertRaises(knowbe4.ApiError) as cm:
+                self.fetch("/v1/training/enrollments", [FakeResp(resp)])
+            self.assertIn("full page with no nextCursor", str(cm.exception))
+            self.assertIn("exactly %d rows" % knowbe4.PER_PAGE, str(cm.exception))
+            self.assertIn("check before trusting a partial pull", str(cm.exception))
+            self.assertIn("/v1/training/enrollments", str(cm.exception))
+
+    def test_cli_full_page_without_cursor_exits_1_and_writes_nothing(self):
+        out_dir = os.path.join(self.tmp.name, "pulls")
+        full = [{"campaign_id": i, "name": "C"} for i in range(knowbe4.PER_PAGE)]
+        code, out, err, _ = self.run_cli("pull", "--out", out_dir, responses=[FakeResp(env(full))])
+        self.assertEqual(code, 1)
+        self.assertIn("nextCursor", err)
+        self.assertFalse(os.path.exists(out_dir))
+
+    def test_short_final_page_is_fine(self):
+        rows, _ = self.fetch("/v1/training/enrollments",
+                             [FakeResp(env([{"n": i} for i in range(knowbe4.PER_PAGE - 1)]))])
+        self.assertEqual(len(rows), knowbe4.PER_PAGE - 1)
+
+    def test_enrollments_without_any_campaign_id_warn_once_on_stderr(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rows, _ = self.fetch("/v1/training/enrollments", [
+                FakeResp(env([enr(PAT, "C", "A", "Passed")], "c1")),
+                FakeResp(env([enr(SAM, "C", "A", "Passed")]))])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(err.getvalue().count("warning:"), 1)
+        self.assertIn("campaign_id", err.getvalue())
+        self.assertIn("campaign names", err.getvalue())
+
+    def test_no_campaign_id_warning_when_present_or_not_applicable(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.fetch("/v1/training/enrollments",
+                       [FakeResp(env([enr(PAT, "C", "A", "Passed", campaign_id=7),
+                                      enr(SAM, "C", "A", "Passed")]))])
+            self.fetch("/v1/training/enrollments", [FakeResp(env([]))])
+            self.fetch("/v1/training/campaigns", [FakeResp(env([{"name": "C"}]))])
+        self.assertEqual(err.getvalue(), "")
+
     def test_caps_at_200_requests_as_an_error(self):
         with self.assertRaises(knowbe4.ApiError):
             with self.fake_open(lambda *a, **k: FakeResp(env([{"n": 1}], "more"))) as op:
@@ -607,12 +657,29 @@ class Summary(Base):
         s, _ = self.summary(camps, [enr(PAT, "Fall 2026", "A", "Passed")])
         self.assertEqual(s["campaigns"][0]["completed"], 1)
 
-    def test_open_ended_old_active_campaign_is_kept(self):
-        camps = [{"name": "Always On", "start_date": "2024-01-01T00:00:00Z", "end_date": None},
-                 {"name": "Undated"}]
+    def test_no_end_date_kept_when_active_status_or_recent_start(self):
+        camps = [{"name": "Always On", "status": "In Progress", "start_date": "2024-01-01T00:00:00Z"},
+                 {"name": "Queued", "status": "Created", "start_date": "2024-01-01T00:00:00Z"},
+                 {"name": "Enrolling", "status": "Enrolling", "start_date": "2024-01-01T00:00:00Z"},
+                 {"name": "Recent Done", "status": "Completed", "start_date": "2026-06-01T00:00:00Z"},
+                 {"name": "Recent Unstated", "start_date": "2026-06-01T00:00:00Z"}]
         s, _ = self.summary(camps + self.CAMPS, [])
         self.assertEqual([c["campaign"] for c in s["campaigns"]],
-                         ["Always On", "Undated", "Fall 2026"])
+                         ["Always On", "Queued", "Enrolling", "Recent Done", "Recent Unstated",
+                          "Fall 2026"])
+
+    def test_no_end_date_and_unreadable_start_is_kept_even_when_completed(self):
+        camps = [{"name": "Undated", "status": "Completed"},
+                 {"name": "Bad Start", "status": "Cancelled", "start_date": "not a date"}]
+        s, _ = self.summary(camps, [])
+        self.assertEqual([c["campaign"] for c in s["campaigns"]], ["Undated", "Bad Start"])
+
+    def test_no_end_date_dropped_when_old_and_not_active(self):
+        camps = [{"name": "Old Done", "status": "Completed", "start_date": "2024-01-01T00:00:00Z"},
+                 {"name": "Old Cancelled", "status": "Cancelled", "start_date": "2024-01-01T00:00:00Z"},
+                 {"name": "Old Unstated", "start_date": "2024-01-01T00:00:00Z", "end_date": None}]
+        s, _ = self.summary(camps + self.CAMPS, [])
+        self.assertEqual([c["campaign"] for c in s["campaigns"]], ["Fall 2026"])
 
     def test_summary_missing_dir_is_exit_2(self):
         code, _, _, _ = self.run_cli("summary", os.path.join(self.tmp.name, "nope"))
