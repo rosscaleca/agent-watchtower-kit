@@ -9,8 +9,9 @@ resolved, one more. One daemon serves every profile; a profile with no ``status`
 Public, read-only feeds, each fetched ONCE per cycle however many profiles read it:
 
   statuspage   ``/api/v2/incidents.json`` on Cloudflare, Anthropic (status.claude.com), OpenAI, GitHub,
-               Tailscale, Zoom, Twilio, ESET and the Atlassian product pages. ``components`` match the
-               incident's component names. OpenAI and Tailscale are hosted on incident.io: the same
+               Tailscale, Zoom, Twilio, ESET, Stripe (www.stripestatus.com) and the Atlassian product
+               pages. ``components`` match the incident's component names. OpenAI and Tailscale are
+               hosted on incident.io: the same
                document with no ``components`` key at all, and no maintenance or per-incident endpoint
                (404). Maintenances, when a profile asks for them, are
                ``/api/v2/scheduled-maintenances/active.json``: the ones in progress, whatever their
@@ -182,6 +183,8 @@ TOLD_CAP = 500
 # --------------------------------------------------------------------------
 
 #: Statuspage-API hosts (verified 2026-12-02). status.anthropic.com redirects to status.claude.com.
+#: Stripe's API is on www.stripestatus.com (incidents, active maintenances and incidents by id all
+#: answered); status.stripe.com has no API (``/api/v2/incidents.json`` is a 404).
 STATUSPAGE_HOSTS = {
     "cloudflare": "www.cloudflarestatus.com",
     "anthropic": "status.claude.com",
@@ -191,6 +194,7 @@ STATUSPAGE_HOSTS = {
     "zoom": "www.zoomstatus.com",
     "twilio": "status.twilio.com",
     "eset": "status.eset.com",
+    "stripe": "www.stripestatus.com",
 }
 #: incident.io-hosted: incidents.json has no components, and the maintenance and per-incident
 #: documents are 404s.

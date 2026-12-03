@@ -1,0 +1,354 @@
+{
+ "page": {
+  "id": "d5zv7xbys5v3",
+  "name": "Stripe",
+  "url": "https://www.stripestatus.com",
+  "time_zone": "Etc/UTC",
+  "updated_at": "2026-12-02T22:44:54.719Z"
+ },
+ "incidents": [
+  {
+   "id": "v59bpmjvwstb",
+   "name": "Elevated MobilePay errors",
+   "status": "resolved",
+   "created_at": "2026-11-27T11:09:14.556Z",
+   "updated_at": "2026-11-27T11:50:52.718Z",
+   "monitoring_at": null,
+   "resolved_at": "2026-11-27T11:50:52.690Z",
+   "impact": "none",
+   "shortlink": "https://stspg.io/n5d9mz131902",
+   "started_at": "2026-11-27T11:09:14.546Z",
+   "page_id": "d5zv7xbys5v3",
+   "incident_updates": [
+    {
+     "id": "4p3dylywtknq",
+     "status": "resolved",
+     "body": "From 10:54 UTC to 11:28 UTC on November 27th 2026, we experienced elevated error rates on MobilePay payments. This issue is now resolved.",
+     "incident_id": "v59bpmjvwstb",
+     "created_at": "2026-11-27T11:50:52.690Z",
+     "updated_at": "2026-11-27T11:50:52.690Z",
+     "display_at": "2026-11-27T11:50:52.690Z",
+     "affected_components": [
+      {
+       "code": "qcs5gg7rz4ps",
+       "name": "Global payments",
+       "old_status": "degraded_performance",
+       "new_status": "operational"
+      },
+      {
+       "code": "glvywj51z2g9",
+       "name": "Acquirers and payment methods",
+       "old_status": "degraded_performance",
+       "new_status": "operational"
+      }
+     ],
+     "deliver_notifications": true,
+     "custom_tweet": null,
+     "tweet_id": null
+    },
+    {
+     "id": "cc5n6p55gbyn",
+     "status": "investigating",
+     "body": "We're currently investigating elevated error rates and response times with MobilePay payments. We'll post an update soon.",
+     "incident_id": "v59bpmjvwstb",
+     "created_at": "2026-11-27T11:09:14.720Z",
+     "updated_at": "2026-11-27T11:09:14.720Z",
+     "display_at": "2026-11-27T11:09:14.720Z",
+     "affected_components": [
+      {
+       "code": "qcs5gg7rz4ps",
+       "name": "Global payments",
+       "old_status": "operational",
+       "new_status": "degraded_performance"
+      },
+      {
+       "code": "glvywj51z2g9",
+       "name": "Acquirers and payment methods",
+       "old_status": "operational",
+       "new_status": "degraded_performance"
+      }
+     ],
+     "deliver_notifications": true,
+     "custom_tweet": null,
+     "tweet_id": null
+    }
+   ],
+   "components": [
+    {
+     "id": "qcs5gg7rz4ps",
+     "name": "Global payments",
+     "status": "operational",
+     "created_at": "2023-05-25T21:26:58.953Z",
+     "updated_at": "2026-11-27T11:50:52.624Z",
+     "position": 2,
+     "description": "Checkout, Elements, Connect, Payment Links, Terminal, 3DS, and more",
+     "showcase": false,
+     "start_date": "2023-05-25",
+     "group_id": null,
+     "page_id": "d5zv7xbys5v3",
+     "group": false,
+     "only_show_if_degraded": false
+    },
+    {
+     "id": "glvywj51z2g9",
+     "name": "Acquirers and payment methods",
+     "status": "operational",
+     "created_at": "2023-05-25T21:28:17.189Z",
+     "updated_at": "2026-11-27T11:50:52.649Z",
+     "position": 6,
+     "description": "Banks, card networks, and local payments",
+     "showcase": false,
+     "start_date": "2023-05-25",
+     "group_id": null,
+     "page_id": "d5zv7xbys5v3",
+     "group": false,
+     "only_show_if_degraded": false
+    }
+   ],
+   "reminder_intervals": null
+  },
+  {
+   "id": "k0m9vtfvkcjz",
+   "name": "Elevated Issuing errors from 17:13 - 20:41 UTC",
+   "status": "resolved",
+   "created_at": "2026-10-28T17:39:01.872Z",
+   "updated_at": "2026-10-28T22:15:06.983Z",
+   "monitoring_at": null,
+   "resolved_at": "2026-10-28T22:15:06.958Z",
+   "impact": "minor",
+   "shortlink": "https://stspg.io/kj9ch2nd498j",
+   "started_at": "2026-10-28T17:39:01.864Z",
+   "page_id": "d5zv7xbys5v3",
+   "incident_updates": [
+    {
+     "id": "7gb5vg7ngllk",
+     "status": "resolved",
+     "body": "From 17:15 - 20:41 UTC, Stripe Issuing cards that were created or updated between 17:15–17:54 UTC experienced elevated error rates for API requests. The majority of errors subsided by 19:32 UTC, with full resolution occurring at 20:41 UTC. [trimmed]",
+     "incident_id": "k0m9vtfvkcjz",
+     "created_at": "2026-10-28T22:15:06.958Z",
+     "updated_at": "2026-10-28T22:15:06.958Z",
+     "display_at": "2026-10-28T22:15:06.958Z",
+     "affected_components": [
+      {
+       "code": "2p0n66vlgnn2",
+       "name": "Stripe API",
+       "old_status": "operational",
+       "new_status": "operational"
+      },
+      {
+       "code": "51gsjcp6h48z",
+       "name": "Banking-as-a-service",
+       "old_status": "operational",
+       "new_status": "operational"
+      }
+     ],
+     "deliver_notifications": false,
+     "custom_tweet": null,
+     "tweet_id": null
+    },
+    {
+     "id": "zv4ryfwhjq7m",
+     "status": "identified",
+     "body": "From 17:15 - 20:41 UTC, Stripe Issuing cards that were created or updated between 17:15–17:54 UTC experienced elevated error rates for API requests. The majority of errors subsided by 19:32 UTC, with full resolution occurring at 20:41 UTC. [trimmed]",
+     "incident_id": "k0m9vtfvkcjz",
+     "created_at": "2026-10-28T21:08:45.225Z",
+     "updated_at": "2026-10-28T21:08:45.225Z",
+     "display_at": "2026-10-28T21:08:45.225Z",
+     "affected_components": [
+      {
+       "code": "2p0n66vlgnn2",
+       "name": "Stripe API",
+       "old_status": "degraded_performance",
+       "new_status": "degraded_performance"
+      },
+      {
+       "code": "51gsjcp6h48z",
+       "name": "Banking-as-a-service",
+       "old_status": "degraded_performance",
+       "new_status": "degraded_performance"
+      }
+     ],
+     "deliver_notifications": true,
+     "custom_tweet": null,
+     "tweet_id": null
+    }
+   ],
+   "components": [
+    {
+     "id": "2p0n66vlgnn2",
+     "name": "Stripe API",
+     "status": "operational",
+     "created_at": "2023-05-25T21:26:05.565Z",
+     "updated_at": "2026-11-17T20:05:20.108Z",
+     "position": 1,
+     "description": null,
+     "showcase": true,
+     "start_date": "2023-03-01",
+     "group_id": null,
+     "page_id": "d5zv7xbys5v3",
+     "group": false,
+     "only_show_if_degraded": false
+    },
+    {
+     "id": "51gsjcp6h48z",
+     "name": "Banking-as-a-service",
+     "status": "operational",
+     "created_at": "2023-05-25T21:27:40.139Z",
+     "updated_at": "2026-10-28T21:21:50.708Z",
+     "position": 4,
+     "description": "Capital, Issuing, and Treasury",
+     "showcase": false,
+     "start_date": "2023-05-25",
+     "group_id": null,
+     "page_id": "d5zv7xbys5v3",
+     "group": false,
+     "only_show_if_degraded": false
+    }
+   ],
+   "reminder_intervals": null
+  },
+  {
+   "id": "drn27663z90v",
+   "name": "Visa authorization errors",
+   "status": "resolved",
+   "created_at": "2026-09-30T02:00:58.253Z",
+   "updated_at": "2026-09-30T03:40:04.347Z",
+   "monitoring_at": "2026-09-30T03:02:13.089Z",
+   "resolved_at": "2026-09-30T03:40:04.311Z",
+   "impact": "none",
+   "shortlink": "https://stspg.io/t5mhk2s9lbb1",
+   "started_at": "2026-09-30T02:00:58.246Z",
+   "page_id": "d5zv7xbys5v3",
+   "incident_updates": [
+    {
+     "id": "dcx84s5p62d7",
+     "status": "resolved",
+     "body": "Between 00:42 and 02:24 UTC September 30th, we saw lower authorization rates on Visa network token transactions. This issue is now resolved.",
+     "incident_id": "drn27663z90v",
+     "created_at": "2026-09-30T03:40:04.311Z",
+     "updated_at": "2026-09-30T03:40:04.311Z",
+     "display_at": "2026-09-30T03:40:04.311Z",
+     "affected_components": null,
+     "deliver_notifications": false,
+     "custom_tweet": null,
+     "tweet_id": null
+    },
+    {
+     "id": "0cy81lxj7fmn",
+     "status": "monitoring",
+     "body": "We're seeing improvement with authorization rates on Visa network token transactions, starting 02:24 UTC September 30th. We're continuing to monitor until the issue is fully resolved. We will provide further updates once we have observed su [trimmed]",
+     "incident_id": "drn27663z90v",
+     "created_at": "2026-09-30T03:02:13.089Z",
+     "updated_at": "2026-09-30T03:02:13.089Z",
+     "display_at": "2026-09-30T03:02:13.089Z",
+     "affected_components": null,
+     "deliver_notifications": false,
+     "custom_tweet": null,
+     "tweet_id": null
+    }
+   ],
+   "components": [],
+   "reminder_intervals": null
+  },
+  {
+   "id": "7lr9lwxqj3c0",
+   "name": "Elevated API Errors",
+   "status": "resolved",
+   "created_at": "2026-09-27T01:03:01.000Z",
+   "updated_at": "2026-09-27T01:51:29.169Z",
+   "monitoring_at": null,
+   "resolved_at": "2026-09-27T01:21:40.000Z",
+   "impact": "major",
+   "shortlink": "https://stspg.io/4ntbqnhzg7bb",
+   "started_at": "2026-09-27T01:03:01.000Z",
+   "page_id": "d5zv7xbys5v3",
+   "incident_updates": [
+    {
+     "id": "t99vk2n1s538",
+     "status": "resolved",
+     "body": "From 00:32 UTC to 01:01 UTC, we saw elevated API errors. This issue is now resolved.",
+     "incident_id": "7lr9lwxqj3c0",
+     "created_at": "2026-09-27T01:21:40.243Z",
+     "updated_at": "2026-09-27T01:51:29.151Z",
+     "display_at": "2026-09-27T01:21:40.000Z",
+     "affected_components": [
+      {
+       "code": "2p0n66vlgnn2",
+       "name": "Stripe API",
+       "old_status": "partial_outage",
+       "new_status": "operational"
+      },
+      {
+       "code": "mdklyd2ynjqv",
+       "name": "Stripe core components",
+       "old_status": "partial_outage",
+       "new_status": "operational"
+      }
+     ],
+     "deliver_notifications": true,
+     "custom_tweet": null,
+     "tweet_id": null
+    },
+    {
+     "id": "4pgrbp9jbg35",
+     "status": "investigating",
+     "body": "Starting 00:32 UTC, we’ve seen elevated failures with the API. We’re investigating and will post an update as soon as possible.",
+     "incident_id": "7lr9lwxqj3c0",
+     "created_at": "2026-09-27T01:03:01.973Z",
+     "updated_at": "2026-09-27T01:51:21.489Z",
+     "display_at": "2026-09-27T01:03:01.000Z",
+     "affected_components": [
+      {
+       "code": "2p0n66vlgnn2",
+       "name": "Stripe API",
+       "old_status": "operational",
+       "new_status": "partial_outage"
+      },
+      {
+       "code": "mdklyd2ynjqv",
+       "name": "Stripe core components",
+       "old_status": "operational",
+       "new_status": "partial_outage"
+      }
+     ],
+     "deliver_notifications": true,
+     "custom_tweet": null,
+     "tweet_id": null
+    }
+   ],
+   "components": [
+    {
+     "id": "2p0n66vlgnn2",
+     "name": "Stripe API",
+     "status": "operational",
+     "created_at": "2023-05-25T21:26:05.565Z",
+     "updated_at": "2026-11-17T20:05:20.108Z",
+     "position": 1,
+     "description": null,
+     "showcase": true,
+     "start_date": "2023-03-01",
+     "group_id": null,
+     "page_id": "d5zv7xbys5v3",
+     "group": false,
+     "only_show_if_degraded": false
+    },
+    {
+     "id": "mdklyd2ynjqv",
+     "name": "Stripe core components",
+     "status": "operational",
+     "created_at": "2023-05-25T21:27:58.262Z",
+     "updated_at": "2026-11-01T14:36:29.221Z",
+     "position": 5,
+     "description": "Dashboard, support, payouts, and webhooks",
+     "showcase": false,
+     "start_date": "2023-07-28",
+     "group_id": null,
+     "page_id": "d5zv7xbys5v3",
+     "group": false,
+     "only_show_if_degraded": false
+    }
+   ],
+   "reminder_intervals": null
+  }
+ ]
+}

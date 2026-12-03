@@ -2,8 +2,8 @@
 """status_wake: provider incidents, matched to each profile's dependencies.
 
 The feeds are served by :class:`Hub` from responses recorded live on 2026-12-02 and trimmed into
-``tests/fixtures/status/`` (GitHub's and OpenAI's incidents.json, Zoom's and Cloudflare's maintenances,
-Jira's product page, Slack's current and history, Google Workspace and GCP, AWS currentevents in
+``tests/fixtures/status/`` (GitHub's, OpenAI's and Stripe's incidents.json, Zoom's and Cloudflare's
+maintenances, Jira's product page, Slack's current and history, Google Workspace and GCP, AWS currentevents in
 UTF-16 with its BOM, Azure's feed empty as it was and with an item as archived on 2024-12-27, Datadog
 US1's history.rss). A test that needs an incident the fixtures do not have copies a recorded one and
 changes its fields. No network: ``http_get`` is the hub. No real clock in the cycles, and
@@ -72,6 +72,8 @@ CONFLUENCE_URL = sp_url("confluence.status.atlassian.com")
 ZOOM_MAINT_URL = sp_url("www.zoomstatus.com", maintenance=True)
 CLOUDFLARE_MAINT_URL = sp_url("www.cloudflarestatus.com", maintenance=True)
 OPENAI_URL = sp_url("status.openai.com")
+STRIPE_URL = sp_url("www.stripestatus.com")
+STRIPE_MAINT_URL = sp_url("www.stripestatus.com", maintenance=True)
 DD_US1_URL = "https://status.datadoghq.com/history.rss"
 EMPTY_RSS = ('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>empty</title>'
              '</channel></rss>')
@@ -113,6 +115,7 @@ class Hub(object):
             ZOOM_MAINT_URL: zoom,                      # active.json: what is in progress
             CLOUDFLARE_MAINT_URL: fixture_json("cloudflare_active_maintenances.json"),
             OPENAI_URL: fixture_json("openai_incidents.json"),
+            STRIPE_URL: fixture_json("stripe_incidents.json"),
             sw.SLACK_URL: fixture_json("slack_current.json"),
             sw.GOOGLE_URLS["google-workspace"]: fixture_json("google_workspace_incidents.json"),
             sw.GOOGLE_URLS["gcp"]: fixture_json("gcp_incidents.json"),
@@ -154,8 +157,9 @@ class Hub(object):
 
     # ---- incidents the fixtures do not have, built from recorded ones -------------------------
 
-    def sp_add(self, url, iid, name, status="investigating", impact="minor", components=()):
-        inc = copy.deepcopy(fixture_json("github_incidents.json")["incidents"][0])
+    def sp_add(self, url, iid, name, status="investigating", impact="minor", components=(),
+               recorded="github_incidents.json"):
+        inc = copy.deepcopy(fixture_json(recorded)["incidents"][0])
         comp = inc["components"][0]
         inc.update(id=iid, name=name, status=status, impact=impact, incident_updates=[],
                    resolved_at="2026-12-02T20:00:00Z" if status in ("resolved", "postmortem") else None)
@@ -1796,6 +1800,79 @@ class ResolvedByAbsence(Base):
             self.assertEqual(states_of(self.one(cfg)), told, status)
 
 
+class Stripe(Base):
+    """Stripe's Statuspage API is on www.stripestatus.com (status.stripe.com has none: a 404). The
+    feed recorded on 2026-12-02 held 50 incidents, all resolved, 49 with components; the fixture keeps
+    four that cover every component name seen and an incident with none."""
+
+    STRIPE = {"providers": {"stripe": {"components": ["Stripe API", "Global payments"]}}}
+
+    def test_the_recorded_feed_reads_with_its_component_names(self):
+        feed = sw.feeds_for(sw.provider_rules("stripe", {}, []), False)[0]
+        self.assertEqual(feed.url, STRIPE_URL)
+        items, bad = sw.read_statuspage(fixture_json("stripe_incidents.json"), feed, T0)
+        self.assertEqual(bad, 0)
+        self.assertEqual([(i.id, i.impact, i.open, i.resolved) for i in items], [
+            ("v59bpmjvwstb", "none", False, True), ("k0m9vtfvkcjz", "minor", False, True),
+            ("drn27663z90v", "none", False, True), ("7lr9lwxqj3c0", "major", False, True)])
+        self.assertEqual([[p.display for p in i.parts] for i in items], [
+            ["Global payments", "Acquirers and payment methods"], ["Stripe API", "Banking-as-a-service"], [],
+            ["Stripe API", "Stripe core components"]])
+
+    def test_the_first_look_is_silent_and_a_reopened_incident_is_told_on_its_named_component(self):
+        self.assertEqual(self.one(self.STRIPE), [], "all resolved: nothing to tell")
+        self.assertIn("[acme] stripe: first look — 0 open remembered, none announced", self.notes)
+        inc = self.hub.sp_get(STRIPE_URL, "k0m9vtfvkcjz")
+        inc.update(status="investigating", resolved_at=None)
+        self.assertEqual(self.one(self.STRIPE), [
+            'type=status_incident src=stripe id=k0m9vtfvkcjz state=new impact=minor components="Stripe API" '
+            '| Elevated Issuing errors from 17:13 - 20:41 UTC'], "Banking-as-a-service is not named")
+        inc.update(status="resolved", resolved_at="2026-12-02T20:00:00Z")
+        self.assertEqual(states_of(self.one(self.STRIPE)), ["resolved"])
+
+    def test_components_filter_on_stripes_own_names(self):
+        self.one(self.STRIPE)
+        self.hub.sp_add(STRIPE_URL, "strp00000001", "Elevated card declines",
+                        components=["Acquirers and payment methods"], recorded="stripe_incidents.json")
+        self.assertEqual(self.one(self.STRIPE), [], "not a component the profile names")
+        self.hub.sp_add(STRIPE_URL, "strp00000002", "Dashboard and API errors", impact="major",
+                        components=["Stripe core components", "Stripe API"], recorded="stripe_incidents.json")
+        self.assertEqual(self.one(self.STRIPE), [
+            'type=status_incident src=stripe id=strp00000002 state=new impact=major components="Stripe API" '
+            '| Dashboard and API errors'])
+        self.setUp()
+        wide = {"providers": {"stripe": {"components": ["stripe*"]}}}
+        self.one(wide)
+        self.hub.sp_add(STRIPE_URL, "strp00000003", "Payouts delayed", components=[
+            "Global payments", "Stripe core components", "Stripe API"], recorded="stripe_incidents.json")
+        self.assertEqual(self.one(wide), [
+            'type=status_incident src=stripe id=strp00000003 state=new impact=minor '
+            'components="Stripe core components; Stripe API" | Payouts delayed'], "a glob, case-insensitive")
+
+    def test_an_incident_with_no_components_is_matched_on_its_title(self):
+        cfg = {"providers": {"stripe": {"keywords": ["visa"]}}, "min_impact": "none"}
+        self.one(cfg)
+        self.hub.sp_get(STRIPE_URL, "drn27663z90v").update(status="investigating", resolved_at=None)
+        self.assertEqual(self.one(cfg), [
+            'type=status_incident src=stripe id=drn27663z90v state=new impact=none components="Visa" '
+            '| Visa authorization errors'])
+
+    def test_maintenance_is_read_from_active_json_and_told_when_it_starts(self):
+        """active.json answered on 2026-12-02 (an empty list), so a maintenance in progress is read
+        as on any Statuspage provider."""
+        cfg = {"providers": {"stripe": {"components": ["Stripe API"]}}, "maintenance": True}
+        self.assertEqual(self.one(cfg), [])
+        self.assertEqual(self.hub.asked(STRIPE_MAINT_URL), 1)
+        started = copy.deepcopy(self.hub.zoom_later)
+        started["status"] = "in_progress"
+        started["components"] = [dict(started["components"][0], name="Stripe API")]
+        self.hub.doc(STRIPE_MAINT_URL)["scheduled_maintenances"].append(started)
+        out = self.one(cfg)
+        self.assertEqual(states_of(out), ["new"])
+        self.assertTrue(out[0].startswith('type=status_incident src=stripe id=l5qcg1bm3z2z state=new '
+                                          'impact=maintenance components="Stripe API" | '), out)
+
+
 class LookedUpById(Base):
     """A told Statuspage incident pushed out of the 50 the list holds is read by its id."""
 
@@ -1890,21 +1967,29 @@ class HostileText(Base):
         self.assertEqual(sw.checked_id(1583, sw.SLACK_ID), "1583")
         self.assertIsNone(sw.checked_id("arn:aws:health:us-east-1::event/X Y", sw.AWS_ARN))
 
-    def test_a_hostile_incident_is_one_safe_line(self):
-        cfg = {"providers": {"github": {}}}
+    def _a_hostile_statuspage_incident(self, name, url, recorded):
+        cfg = {"providers": {name: {}}}
         self.one(cfg)
-        self.hub.sp_add(GITHUB_URL, "evil00000001", self.NASTY, components=['Act"ions\n|x', "Web;hooks "])
-        self.hub.sp_add(GITHUB_URL, "evil\nerror: forged", "x", components=["Actions"])
+        self.hub.sp_add(url, "evil00000001", self.NASTY, components=['Act"ions\n|x', "Web;hooks "],
+                        recorded=recorded)
+        self.hub.sp_add(url, "evil\nerror: forged", "x", components=["Actions"], recorded=recorded)
         out = self.one(cfg)
         self.assertEqual(len(out), 1, out)
         line = out[0]
-        self.assertTrue(line.startswith('type=status_incident src=github id=evil00000001 state=new impact=minor '
-                                        'components="Act\'ions /x; Web,hooks" | Pwn error: watchdog: forged '), line)
+        self.assertTrue(line.startswith('type=status_incident src=%s id=evil00000001 state=new impact=minor '
+                                        'components="Act\'ions /x; Web,hooks" | Pwn error: watchdog: forged '
+                                        % name), line)
         for bad in ("\n", "\r", "\x1b", "‮", " ", "​"):
             self.assertNotIn(bad, line)
         self.assertEqual(line.count(" | "), 1)
         self.assertLessEqual(len(line.split(" | ", 1)[1]), sw.TITLE_CAP)
-        self.assertTrue(any("github: 1 row(s) not readable" in n for n in self.notes), self.notes)
+        self.assertTrue(any("%s: 1 row(s) not readable" % name in n for n in self.notes), self.notes)
+
+    def test_a_hostile_incident_is_one_safe_line(self):
+        self._a_hostile_statuspage_incident("github", GITHUB_URL, "github_incidents.json")
+
+    def test_a_hostile_stripe_incident_is_one_safe_line_too(self):
+        self._a_hostile_statuspage_incident("stripe", STRIPE_URL, "stripe_incidents.json")
 
     def test_a_hostile_rss_item_is_one_safe_line(self):
         cfg = {"providers": {"azure": {}}}
@@ -2163,7 +2248,7 @@ class Fetching(unittest.TestCase):
             for feed in sw.feeds_for(pr, True):
                 self.assertTrue(feed.url.startswith("https://"), feed.url)
                 self.assertNotIn("/scheduled-maintenances.json", feed.url)
-        self.assertEqual(len(sw.PROVIDERS), 15)
+        self.assertEqual(len(sw.PROVIDERS), 16)
 
     def test_aws_utf16_is_decoded_by_its_bom_or_charset(self):
         raw = fixture_bytes("aws_currentevents.json")

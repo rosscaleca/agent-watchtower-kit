@@ -21,6 +21,7 @@ Every feed is public and read-only, and is read once per cycle however many prof
 | `zoom` | `https://www.zoomstatus.com/api/v2/incidents.json` | `https://www.zoomstatus.com/incidents/<id>` | component names | | same |
 | `twilio` | `https://status.twilio.com/api/v2/incidents.json` | `https://status.twilio.com/incidents/<id>` | component names | | same |
 | `eset` | `https://status.eset.com/api/v2/incidents.json` | `https://status.eset.com/incidents/<id>` | component names | | same |
+| `stripe` | `https://www.stripestatus.com/api/v2/incidents.json` (status.stripe.com has no API: `/api/v2/incidents.json` there is a 404) | `https://www.stripestatus.com/incidents/<id>` | component names: `Stripe API`, `Global payments`, `Revenue and finance automation`, `Banking-as-a-service`, `Stripe core components`, `Acquirers and payment methods` (the page's list on 2026-12-02, no groups) | | same |
 | `slack` | `https://slack-status.com/api/v2.0.0/current` | not addressable by id: find the id in `https://slack-status.com/api/v2.0.0/history` (each entry has its `url`) | `services` | | it leaves the active list (two reads in a row), or its status is `resolved` |
 | `google-workspace` | `https://www.google.com/appsstatus/dashboard/incidents.json` | `https://www.google.com/appsstatus/dashboard/incidents/<id>` | `affected_products` | | `end` is set |
 | `gcp` | `https://status.cloud.google.com/incidents.json` | `https://status.cloud.google.com/incidents/<id>` | `affected_products` | `regions` | `end` is set |

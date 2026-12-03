@@ -78,10 +78,10 @@ unverified.
   operator's view: [systems/advisories.md](systems/advisories.md).
 - **`status` watches the SERVICES a profile depends on**: an incident on a provider's public status
   page, in a part the profile names (`providers` → `components`, `keywords`, and `regions` /
-  `services` for AWS and GCP; a profile with no `status` block gets nothing). Fifteen providers
+  `services` for AWS and GCP; a profile with no `status` block gets nothing). Sixteen providers
   from six kinds of feed, each read ONCE per cycle for every profile: the Statuspage API
-  (`incidents.json`) for Cloudflare, Anthropic, OpenAI, GitHub, Tailscale, Zoom, Twilio, ESET and
-  the Atlassian product pages; Slack's `current`; Google Workspace's and GCP's `incidents.json`;
+  (`incidents.json`) for Cloudflare, Anthropic, OpenAI, GitHub, Tailscale, Zoom, Twilio, ESET,
+  Stripe and the Atlassian product pages; Slack's `current`; Google Workspace's and GCP's `incidents.json`;
   AWS `currentevents` (UTF-16); Azure's RSS; Datadog's `history.rss` per site. Every 5 minutes
   plus up to 30 s of jitter, and the state file is written every cycle, so the watchdog's
   10-minute threshold applies unchanged. A feed that fails is skipped for 1, 2, then 4 cycles
