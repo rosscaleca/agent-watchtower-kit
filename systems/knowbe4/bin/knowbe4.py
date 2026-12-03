@@ -163,7 +163,8 @@ def fetch_all(path, cred):
         if cursor is None or cursor == "":
             if len(resp["data"]) >= PER_PAGE:
                 raise ApiError("GET %s failed: full page with no nextCursor; the API's cursor "
-                               "field may have changed" % path)
+                               "field may have changed, or there are exactly %d rows; "
+                               "check before trusting a partial pull" % (path, PER_PAGE))
             break
         cursor = str(cursor)
         time.sleep(PAGE_PAUSE)

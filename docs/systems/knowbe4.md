@@ -107,7 +107,7 @@ The scale is the kit's. Nothing here is **Critical** by itself.
   So the script fails loudly if the shape changes, and an owner can tell: a response that is
   not the envelope (a bare list included) is an error, and so is a page that comes back full
   (`per_page` rows) with no `nextCursor`, which would otherwise silently cut enrollments at the
-  page size. Either way it exits 1 naming the path and writes nothing. The script stops when
+  page size (or, rarely, the data really is exactly `per_page` rows; check before trusting a partial pull). Either way it exits 1 naming the path and writes nothing. The script stops when
   `nextCursor` is missing or empty on a short page, or `data` is empty. It is capped at 200
   requests; hitting the cap is an error and nothing is written.
 - **Campaign names are free text, the date in a name can be wrong** (for example "2031.04" on a
@@ -117,12 +117,12 @@ The scale is the kit's. Nothing here is **Critical** by itself.
   field on an enrollment was **observed on the live API on 2026-12-03 and is not in the
   published spec's Enrollment schema**. It falls back to the name only for an enrollment that
   has no id. If no enrollment in a pull carries a `campaign_id`, `pull` warns once on stderr
-  that matching falls back to campaign names, so a change in the API is visible.
+  that matching falls back to campaign names (once per run, not once ever), so a change in the API is visible.
 - **Old leftover `Past Due` modules can sit for years.** Report them once with their age, and
   let the owner decide whether to finish or remove them.
 - **An enrollment's campaign may not be in the campaigns list** (deleted or archived campaigns).
   Tolerate the gap.
 - **A campaign with no end date** appears in the per-campaign rows only while its `status` is
-  `Created`, `Enrolling` or `In Progress`, or when it started within the 12-month window. An old
+  `Created`, `Enrolling` or `In Progress`, or when it started within the 12-month window, or when its start date can't be read, since the script can't show it's old. An old
   campaign with no end date that is `Completed` or `Cancelled` is dropped. (Spec statuses:
   Created, Enrolling, In Progress, Completed, Cancelled.)

@@ -175,6 +175,8 @@ class Paging(Base):
             with self.assertRaises(knowbe4.ApiError) as cm:
                 self.fetch("/v1/training/enrollments", [FakeResp(resp)])
             self.assertIn("full page with no nextCursor", str(cm.exception))
+            self.assertIn("exactly %d rows" % knowbe4.PER_PAGE, str(cm.exception))
+            self.assertIn("check before trusting a partial pull", str(cm.exception))
             self.assertIn("/v1/training/enrollments", str(cm.exception))
 
     def test_cli_full_page_without_cursor_exits_1_and_writes_nothing(self):
@@ -665,6 +667,12 @@ class Summary(Base):
         self.assertEqual([c["campaign"] for c in s["campaigns"]],
                          ["Always On", "Queued", "Enrolling", "Recent Done", "Recent Unstated",
                           "Fall 2026"])
+
+    def test_no_end_date_and_unreadable_start_is_kept_even_when_completed(self):
+        camps = [{"name": "Undated", "status": "Completed"},
+                 {"name": "Bad Start", "status": "Cancelled", "start_date": "not a date"}]
+        s, _ = self.summary(camps, [])
+        self.assertEqual([c["campaign"] for c in s["campaigns"]], ["Undated", "Bad Start"])
 
     def test_no_end_date_dropped_when_old_and_not_active(self):
         camps = [{"name": "Old Done", "status": "Completed", "start_date": "2024-01-01T00:00:00Z"},
