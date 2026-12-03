@@ -84,9 +84,24 @@ DEFAULT_STALE_MIN = 10
 DEFAULT_RENOTIFY_MIN = 60
 STARTUP_GRACE_SECS = 300
 
+
+def _status_configured(block):
+    """Is a profile's ``status`` block one the status daemon polls? Asked of the daemon's own
+    ``rules_of``, so the two cannot disagree: a block whose every provider is invalid is not polled,
+    so it is not configured, and a missing state file for it is not an error. Imported on first use,
+    and only the validation runs: no feed is read. If the module cannot be imported, any non-empty
+    ``providers`` counts, so a broken daemon file is watched rather than excused."""
+    try:
+        import status_wake  # sibling module; the daemons dir is sys.path[0] when run as a script
+    except Exception:
+        return isinstance(block, dict) and bool(block.get("providers"))
+    return status_wake.rules_of(block)[0] is not None
+
+
 # source -> (config key on the profile, config subkey whose emptiness means
-# "not configured" — or a tuple of subkeys, any one of which configures it —,
-# credential key whose placeholder parks the profile)
+# "not configured" — or a tuple of subkeys, any one of which configures it, or
+# a function of the block that says whether it is configured —, credential key
+# whose placeholder parks the profile)
 SOURCES = {
     "github": ("github", "repos", None),
     "jira": ("jira", "projects", "api_token"),
@@ -97,6 +112,8 @@ SOURCES = {
     # Hourly feed reads, but the daemon touches its state file every 5 minutes between them,
     # so the same stale threshold applies. Public feeds: nothing parks it.
     "advisories": ("advisories", ("vendors", "ecosystems", "keywords"), None),
+    # Five-minute feed reads, and a state file saved every cycle. Public feeds: nothing parks it.
+    "status": ("status", _status_configured, None),
 }
 PLACEHOLDERS = ("PASTE-TOKEN-HERE", "PASTE-KEY-HERE", "", None)
 #: The daemons the fleet report covers. Deliberately NOT `SOURCES`: that is
@@ -159,9 +176,13 @@ def classify(profile, source, cfg_block, labels, stale_secs, now):
     """Return (status, detail) where status in {ok, parked, missing, stale, dead}."""
     key, required, cred = SOURCES[source]
     block = (cfg_block or {}).get(key)
-    keys = required if isinstance(required, tuple) else (required,)
-    if not block or not any(block.get(k) for k in keys):
-        return "unconfigured", ""
+    if callable(required):
+        if not isinstance(block, dict) or not required(block):
+            return "unconfigured", ""
+    else:
+        keys = required if isinstance(required, tuple) else (required,)
+        if not block or not any(block.get(k) for k in keys):
+            return "unconfigured", ""
     if cred and not _has_credential(source, block, cred):
         return "parked", "%s is a placeholder" % cred
     if labels is not None and ("com.watchtower.%s" % source) not in labels:

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Derived from datadog_us1_history.rss (recorded 2026-12-02): its resolved "Delayed Metrics" item with
+     a newer entry labelled "Update", as Statuspage (which serves status.datadoghq.com) labels a follow-up
+     posted without a status change. -->
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Datadog US1 Status - Incident History</title>
+    <link>https://status.datadoghq.com</link>
+    <description>Incident history for Datadog US1 Status</description>
+    <lastBuildDate>Tue, 24 Nov 2026 23:05:10 +0000</lastBuildDate>
+    <atom:link href="https://status.datadoghq.com/history.rss" rel="self"></atom:link>
+    <item>
+      <title>Delayed Metrics</title>
+      <link>https://status.datadoghq.com/1ead0bf2-469e-4470-8446-cea9d8609e11</link>
+      <guid isPermaLink="true">https://status.datadoghq.com/1ead0bf2-469e-4470-8446-cea9d8609e11</guid>
+      <pubDate>Tue, 24 Nov 2026 23:05:10 +0000</pubDate>
+      <category>incident</category>
+      <description>&lt;p&gt;&lt;small&gt;Nov 24, 23:05 UTC&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Update&lt;/strong&gt; - A follow-up: backfilled data is now visible for all affected metrics. &lt;/p&gt;&lt;p&gt;&lt;small&gt;Nov 24, 21:32 UTC&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Resolved&lt;/strong&gt; - The issue is now resolved. &lt;/p&gt;&lt;p&gt;&lt;small&gt;Nov 24, 21:18 UTC&lt;/small&gt;&lt;br&gt;&lt;strong&gt;Identified&lt;/strong&gt; - We identified the issue and are rolling out mitigations. &lt;/p&gt;</description>
+    </item>
+  </channel>
+</rss>

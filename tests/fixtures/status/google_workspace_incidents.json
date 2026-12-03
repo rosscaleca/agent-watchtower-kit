@@ -1,0 +1,88 @@
+[
+ {
+  "id": "BoKRw5LNb3Vb2NadUJRU",
+  "number": "4540119311768408175",
+  "begin": "2026-09-25T15:47:00+00:00",
+  "created": "2026-09-25T16:29:32+00:00",
+  "end": "2026-09-25T16:40:00+00:00",
+  "modified": "2026-09-25T16:53:22+00:00",
+  "external_desc": "**Summary:**\nMitigating elevated error rate with Google Workspace Studio web.\n**Description:**\nMitigation work is currently underway by our engineering team.\nWe do not have an ETA for mitigation at t…",
+  "updates": [
+   {
+    "created": "2026-09-25T16:52:54+00:00",
+    "modified": "2026-09-25T16:53:22+00:00",
+    "when": "2026-09-25T16:52:54+00:00",
+    "text": "**Summary:**\nMitigated elevated error rate with Google Workspace Studio web.\n**Description:**\nThe issue with Google Workspace Studio has been resolved for all …",
+    "status": "AVAILABLE"
+   },
+   {
+    "created": "2026-09-25T16:29:32+00:00",
+    "modified": "2026-09-25T16:52:54+00:00",
+    "when": "2026-09-25T16:29:32+00:00",
+    "text": "**Summary:**\nMitigating elevated error rate with Google Workspace Studio web.\n**Description:**\nMitigation work is currently underway by our engineering team.\nW…",
+    "status": "SERVICE_INFORMATION"
+   }
+  ],
+  "most_recent_update": {
+   "created": "2026-09-25T16:52:54+00:00",
+   "modified": "2026-09-25T16:53:22+00:00",
+   "when": "2026-09-25T16:52:54+00:00",
+   "text": "**Summary:**\nMitigated elevated error rate with Google Workspace Studio web.\n**Description:**\nThe issue with Google Workspace Studio has been resolved for all …",
+   "status": "AVAILABLE"
+  },
+  "status_impact": "SERVICE_INFORMATION",
+  "severity": "low",
+  "service_key": "m5tLdjJLc4EL8ZTnL5RZ",
+  "service_name": "Google Workspace Studio",
+  "affected_products": [
+   {
+    "title": "Google Workspace Studio",
+    "id": "m5tLdjJLc4EL8ZTnL5RZ"
+   }
+  ],
+  "uri": "incidents/BoKRw5LNb3Vb2NadUJRU"
+ },
+ {
+  "id": "B5V4MfnVp97nxoTYbxdX",
+  "number": "9353823205405529898",
+  "begin": "2026-09-18T05:00:00+00:00",
+  "created": "2026-09-22T21:38:51+00:00",
+  "end": "2026-09-24T18:00:00+00:00",
+  "modified": "2026-09-25T00:04:37+00:00",
+  "external_desc": "**Title:**\nGmail Android App users on the latest Gmail Android release may experience issues accessing their inbox.\n**Description:**\nOur engineering team has identified the root cause and is actively…",
+  "updates": [
+   {
+    "created": "2026-09-25T00:04:24+00:00",
+    "modified": "2026-09-25T00:04:37+00:00",
+    "when": "2026-09-25T00:04:24+00:00",
+    "text": "**summary**\nGmail Android App users on the previous Gmail Android release may have experienced issues accessing their inbox.\n**Description**\nThe issue with Gma…",
+    "status": "AVAILABLE"
+   },
+   {
+    "created": "2026-09-24T22:29:58+00:00",
+    "modified": "2026-09-25T00:04:24+00:00",
+    "when": "2026-09-24T22:29:58+00:00",
+    "text": "**Title:**\nGmail Android App users on the latest Gmail Android release may experience issues accessing their inbox.\n**Description:**\nOur engineering team has i…",
+    "status": "SERVICE_INFORMATION"
+   }
+  ],
+  "most_recent_update": {
+   "created": "2026-09-25T00:04:24+00:00",
+   "modified": "2026-09-25T00:04:37+00:00",
+   "when": "2026-09-25T00:04:24+00:00",
+   "text": "**summary**\nGmail Android App users on the previous Gmail Android release may have experienced issues accessing their inbox.\n**Description**\nThe issue with Gma…",
+   "status": "AVAILABLE"
+  },
+  "status_impact": "SERVICE_INFORMATION",
+  "severity": "low",
+  "service_key": "prPt2Yra2CbGsbEm9cpC",
+  "service_name": "Gmail",
+  "affected_products": [
+   {
+    "title": "Gmail",
+    "id": "prPt2Yra2CbGsbEm9cpC"
+   }
+  ],
+  "uri": "incidents/B5V4MfnVp97nxoTYbxdX"
+ }
+]
