@@ -36,7 +36,7 @@ PHONE_LIKE = (re.compile(r"\+\d[\d\s().-]{7,}\d"),
               re.compile(r"\(\d{3}\)\s?\d{3}-\d{4}"),
               re.compile(r"\b\d{3}-\d{3}-\d{4}\b"))
 # Matched against ALL the digits of a phone-like string, never searched inside it, so a 555-01
-# run inside a longer real-looking number (+44 7555 012345) is not mistaken for a reserved one.
+# run inside a longer real-looking number (+999 7555 012345) is not mistaken for a reserved one.
 # The invented forms: the kit's +1 555 01xx (optionally with three more digits, +1 555 0100 123),
 # and a North American 555-0100..0199 number with an area code, (202) 555-0142. Country code 1 only.
 RESERVED_PHONE = re.compile(r"1?55501\d{2}(?:\d{3})?|1?\d{3}55501\d{2}")
@@ -229,9 +229,11 @@ class ReservedNames(unittest.TestCase):
         self.assertEqual((emails, phones), (5, 3))
 
     def test_checker_needs_the_whole_number_to_be_reserved(self):
-        # A 555-01 run inside a longer, real-looking number is not a reserved number.
-        for bad in ("+44 7555 012345", "+44 7555 0123456", "+1 202 555 0142 99", "+15550100123456",
-                    "+7 202 555 0142", "(202) 555-0100 and +44 20 5550 1001"):
+        # A 555-01 run inside a longer, real-looking number is not a reserved number; the old
+        # search-based check passed the first five. Never real: +999 and +990 are unassigned
+        # country codes, and the +1 ones have too many digits or the unassigned area code 555.
+        for bad in ("+999 7555 012345", "+990 7555 0123456", "+1 202 555 0142 99", "+15550100123456",
+                    "+999 202 555 0142", "(202) 555-0100 and +999 20 5550 1001"):
             with self.subTest(number=bad):
                 problems, _, phones = scan_text(bad)
                 self.assertGreater(phones, 0)

@@ -94,9 +94,9 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(r.audience, "correspondent")
 
     def test_unknown_address_refused_and_named(self):
-        r = self.check(["stranger@example.org"], "quiet")
+        r = self.check(["stranger@example.net"], "quiet")
         self.assertFalse(r.ok)
-        self.assertIn("stranger@example.org", " ".join(r.reasons))
+        self.assertIn("stranger@example.net", " ".join(r.reasons))
 
     def test_empty_to_refused(self):
         self.assertFalse(self.check([], "quiet").ok)
@@ -108,7 +108,7 @@ class GuardTests(unittest.TestCase):
     def test_cc_rules(self):
         self.assertTrue(self.check(["pat@acme.example"], "ack", cc=["owner@example.com"]).ok)
         self.assertFalse(self.check(["pat@acme.example"], "ack", cc=["security@acme.example"]).ok)
-        self.assertFalse(self.check(["pat@acme.example"], "ack", cc=["stranger@example.org"]).ok)
+        self.assertFalse(self.check(["pat@acme.example"], "ack", cc=["stranger@example.net"]).ok)
         self.assertFalse(self.check(["owner@example.com"], "quiet", cc=["pat@acme.example"]).ok)
 
     def test_correspondent_findings_refused(self):
@@ -248,7 +248,7 @@ class GuardTests(unittest.TestCase):
     def test_audience_of(self):
         self.assertEqual(guard.audience_of(self.rec, "owner2@example.net"), "owner")
         self.assertEqual(guard.audience_of(self.rec, "claude-dev@example.com"), "agent")
-        self.assertIsNone(guard.audience_of(self.rec, "x@example.org"))
+        self.assertIsNone(guard.audience_of(self.rec, "x@example.net"))
         self.assertIsNone(guard.audience_of(self.rec, "garbage"))
 
     def test_load_recipients_errors(self):
@@ -284,7 +284,7 @@ class GuardTests(unittest.TestCase):
     def test_sendcheck_to_is_normalized(self):
         r = self.check(["Pat Lee <Pat@Acme.Example>"], "ack")
         self.assertEqual(r.to, ["pat@acme.example"])
-        self.assertEqual(self.check(["stranger@example.org"], "ack").to, [])
+        self.assertEqual(self.check(["stranger@example.net"], "ack").to, [])
 
     def test_normalize_rejects_smuggling(self):
         bad = ["a@example.com, b@example.com", "a@example.com;b@example.com", "a@example.com\r\nBcc: x@example.net",

@@ -272,7 +272,7 @@ class LogSafety(NotifyCase):
 
 class Refusals(NotifyCase):
     def test_refused_unknown_recipient_exit_2(self):
-        rc, o = self.run_notify(self.spec(to=["stranger@example.org"]))
+        rc, o = self.run_notify(self.spec(to=["stranger@example.net"]))
         self.assertEqual(rc, 2)
         self.assertTrue(o.startswith("refused: "))
         self.assertEqual(self.call_count(), 0)
