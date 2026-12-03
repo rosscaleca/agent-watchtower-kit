@@ -6,10 +6,10 @@ A Watchtower session watches two kinds of systems:
   mail inbox, polled every 60–90 seconds. Public vulnerability advisories (hourly) and provider
   status pages (every 5 minutes) are polled too. Each daemon wakes the session with one line per
   event.
-- **Systems the session reads on a schedule:** Microsoft 365, Datadog (and AWS through it), and
-  ESET PROTECT. The `schedule` source wakes the session every hour. The session runs its check,
-  judges what it finds, and reports: an alert for anything serious, a daily digest for the
-  rest.
+- **Systems the session reads on a schedule:** Microsoft 365, Datadog (and AWS through it),
+  ESET PROTECT, and KnowBe4 security-awareness training. The `schedule` source wakes the
+  session every hour. The session runs its check, judges what it finds, and reports: an alert
+  for anything serious, a daily digest for the rest.
 
 Access is **read-only** everywhere. The session recommends, and the client's admin makes every
 change.
@@ -21,6 +21,7 @@ change.
 | **Microsoft 365**: Entra ID, Exchange Online, SharePoint/OneDrive, Intune, Defender | Sign-ins, directory changes, unified audit log (mailbox and file activity); daily security posture | Scheduled check + daily snapshot and diff | Hourly at `HH:05`; daily | One app registration, read-only application permissions, admin consent | [microsoft-365.md](microsoft-365.md) |
 | **Datadog**, and **AWS** through it | Cloud SIEM signals, monitors, CloudTrail and RDS events, application auth logs, backup freshness | Scheduled check | Hourly; backup checks 3 times a day | A read-only Datadog connector for the session | [datadog.md](datadog.md) |
 | **ESET PROTECT Cloud** (endpoints) | Detections, device health; daily inventory and policy diff | Scheduled check + daily diff | Hourly; daily | A dedicated read-only API user | [eset-protect.md](eset-protect.md) |
+| **KnowBe4** security-awareness training | Training campaigns, enrollments, overdue training | Scheduled check | Daily | A read-only Reporting API key | [knowbe4.md](knowbe4.md) |
 | **GitHub** | PRs, reviews, comments, CI runs | `github` daemon | Every 60 s | A `gh` login that can read the profile's repos | [reference](../reference.md#design-notes-source-by-source) |
 | **Bitbucket** | PRs and comments | `bitbucket` daemon | Every 90 s | `bkt` configured for the repos | [reference](../reference.md#design-notes-source-by-source) |
 | **Jira** | Ticket changes and comments; stalled tickets | `jira` and `stalled` daemons | Every 60 s | The agent's own Atlassian account and API token, Member on its projects | [atlassian-service-account.md](../atlassian-service-account.md) |
