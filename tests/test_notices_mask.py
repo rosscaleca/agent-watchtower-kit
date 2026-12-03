@@ -62,6 +62,47 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(mask.find_emails("x pat@acme.example, j***@acme.example y a.b@example.net"),
                          ["pat@acme.example", "a.b@example.net"])
 
+    def test_ipv4_punctuation(self):
+        for src, want in (("seen 203.0.113.9.", "seen 203.0.x.x."), ("a 203.0.113.9, b", "a 203.0.x.x, b"),
+                          ("(203.0.113.9)", "(203.0.x.x)"), ("203.0.113.9:443", "203.0.x.x:443")):
+            self.assertEqual(mask.mask_text(src), want)
+            self.assertEqual(mask.find_ips(src), ["203.0.113.9"])
+
+    def test_version_string_untouched(self):
+        self.assertEqual(mask.mask_text("build 10.0.1.2.3 ok"), "build 10.0.1.2.3 ok")
+        self.assertEqual(mask.find_ips("build 10.0.1.2.3 ok"), [])
+
+    def test_ipv4_mapped_ipv6(self):
+        self.assertEqual(mask.mask_text("::ffff:203.0.113.9"), "0:0:x::")
+        self.assertEqual(mask.find_ips("::ffff:203.0.113.9"), ["::ffff:203.0.113.9"])
+
+    def test_ipv6_glued_to_words(self):
+        self.assertEqual(mask.mask_ip("addr:2001:db8::1"), "addr:2001:db8:x::")
+        self.assertEqual(mask.mask_ip("x_fe80::1"), "x_fe80:0:x::")
+
+    def test_bare_double_colon_left_alone(self):
+        self.assertEqual(mask.mask_text("a :: b"), "a :: b")
+        self.assertEqual(mask.find_ips("a :: b"), [])
+
+    def test_unicode_email(self):
+        self.assertEqual(mask.mask_email("mail Jos\u00e9@acme.example."), "mail J***@acme.example.")
+        self.assertEqual(mask.mask_email("p***@acme.example"), "p***@acme.example")
+
+    def test_check_snapshot_scans_keys_without_echo(self):
+        probs = mask.check_snapshot({"203.0.113.9": 3, "pat@acme.example": 2, "ok": {"203.0.113.9": 1}})
+        self.assertEqual(len(probs), 3)
+        for p in probs:
+            self.assertIn("key", p)
+            self.assertNotIn("203.0.113.9", p)
+            self.assertNotIn("pat@acme.example", p)
+
+    def test_check_snapshot_is_broader_than_masker(self):
+        # unvalidated IPv4 shape and an IPv6 glued to text are both flagged
+        self.assertTrue(mask.check_snapshot({"a": "999.1.1.1"}))
+        self.assertTrue(mask.check_snapshot({"a": "addr:2001:db8::1"}))
+        self.assertTrue(mask.check_snapshot({"a": "Jos\u00e9@acme.example"}))
+        self.assertEqual(mask.check_snapshot({"a": "p***@acme.example 2001:db8:x::"}), [])
+
 
 if __name__ == "__main__":
     unittest.main()
