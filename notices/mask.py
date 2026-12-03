@@ -161,6 +161,13 @@ def _leaks(text: str) -> list:
     return kinds
 
 
+def leak_kinds(text: str) -> list:
+    """Distinct kinds of leak the broad detector finds in ``text`` ("IP address", "email address"),
+    never the matched values. Fail-closed: any IP or email shape counts, valid or not."""
+    names = {"raw IP": "IP address", "raw email": "email address"}
+    return [names[k] for k in _leaks(text)]
+
+
 def _walk(obj, path):
     """Yield (path, string, is_key). A key that leaks is reported under a placeholder, never echoed."""
     if isinstance(obj, str):

@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""``notices/guard.py``: who a seat may mail, which kinds each audience gets, and the client leak check."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from notices import guard, mask  # noqa: E402
+
+RECIPIENTS = {
+    "owner": ["owner@example.com"],
+    "owner_other": ["owner2@example.net"],
+    "correspondents": ["pat@acme.example"],
+    "clients": ["security@acme.example"],
+    "client_senders_file": "context/senders.md",
+    "agents": ["claude-dev@example.com"],
+    "always_cc": "boss@example.com",
+    "sms_numbers": ["+15550100"],
+    "some_future_key": 1,
+}
+
+SENDERS = """# Senders
+
+## Allowlisted
+
+| Address | Note |
+|---|---|
+| Lee@Acme.Example | main contact |
+| <!-- addr --> | placeholder |
+| not an address | skipped |
+| `ops@acme.example` | ticks |
+
+## Blocked
+
+| bad@acme.example | x |
+"""
+
+
+def make_seat(recipients=RECIPIENTS, senders=SENDERS, raw=None):
+    d = tempfile.mkdtemp(prefix="guard-test-")
+    os.makedirs(os.path.join(d, "context"))
+    with open(os.path.join(d, "context", "recipients.json"), "w") as f:
+        f.write(raw if raw is not None else json.dumps(recipients))
+    if senders is not None:
+        with open(os.path.join(d, "context", "senders.md"), "w") as f:
+            f.write(senders)
+    return d
+
+
+class GuardTests(unittest.TestCase):
+    def setUp(self):
+        self.rec = guard.load_recipients(make_seat())
+
+    def check(self, to, kind, text="hello", cc=(), approved=None, settings=None):
+        return guard.check_send(self.rec, settings or {}, list(to), list(cc), kind, text, approved)
+
+    def test_owner_default_ok_and_always_cc_added(self):
+        r = self.check(["owner@example.com"], "findings")
+        self.assertTrue(r.ok, r.reasons)
+        self.assertEqual(r.audience, "owner")
+        self.assertEqual(r.cc, ["boss@example.com"])
+        r = self.check(["owner@example.com"], "quiet", cc=["boss@example.com"])
+        self.assertEqual(r.cc, ["boss@example.com"])
+        r = self.check(["boss@example.com"], "quiet")
+        self.assertEqual(r.cc, [])
+
+    def test_always_cc_null_skipped(self):
+        rec = dict(self.rec, always_cc=None)
+        r = guard.check_send(rec, {}, ["owner@example.com"], [], "quiet", "x")
+        self.assertTrue(r.ok)
+        self.assertEqual(r.cc, [])
+
+    def test_owner_all_kinds(self):
+        for k in guard.KINDS:
+            self.assertTrue(self.check(["owner2@example.net"], k).ok, k)
+
+    def test_normalizes_display_name_and_case(self):
+        self.assertEqual(guard.normalize_address("Pat Lee <Pat@Acme.Example>"), "pat@acme.example")
+        self.assertIsNone(guard.normalize_address("nobody"))
+        self.assertIsNone(guard.normalize_address("a b@acme.example"))
+        r = self.check(["Pat Lee <Pat@Acme.Example>"], "ack")
+        self.assertTrue(r.ok, r.reasons)
+        self.assertEqual(r.audience, "correspondent")
+
+    def test_unknown_address_refused_and_named(self):
+        r = self.check(["stranger@example.org"], "quiet")
+        self.assertFalse(r.ok)
+        self.assertIn("stranger@example.org", " ".join(r.reasons))
+
+    def test_empty_to_refused(self):
+        self.assertFalse(self.check([], "quiet").ok)
+
+    def test_mixed_audiences_refused(self):
+        r = self.check(["owner@example.com", "pat@acme.example"], "ack")
+        self.assertFalse(r.ok)
+
+    def test_cc_rules(self):
+        self.assertTrue(self.check(["pat@acme.example"], "ack", cc=["owner@example.com"]).ok)
+        self.assertFalse(self.check(["pat@acme.example"], "ack", cc=["security@acme.example"]).ok)
+        self.assertFalse(self.check(["pat@acme.example"], "ack", cc=["stranger@example.org"]).ok)
+        self.assertFalse(self.check(["owner@example.com"], "quiet", cc=["pat@acme.example"]).ok)
+
+    def test_correspondent_findings_refused(self):
+        self.assertFalse(self.check(["pat@acme.example"], "findings").ok)
+
+    def test_correspondent_reply_needs_approved(self):
+        self.assertFalse(self.check(["pat@acme.example"], "reply").ok)
+        self.assertFalse(self.check(["pat@acme.example"], "reply", approved="  ").ok)
+        self.assertTrue(self.check(["pat@acme.example"], "reply", approved="ross ok 12").ok)
+
+    def test_client_leak_refused(self):
+        r = self.check(["security@acme.example"], "findings", text="login from 203.0.113.9 today")
+        self.assertFalse(r.ok)
+        joined = " ".join(r.reasons)
+        self.assertIn("IP address", joined)
+        self.assertNotIn("203.0.113.9", joined)
+
+    def test_client_leak_kinds_named_not_values(self):
+        cases = [
+            ("mail pat@acme.example", "email address"),
+            ("ticket 1234567", "long number"),
+            ("arn:aws:iam::x", "AWS ARN"),
+            ("see /Users/someone/x", "file path"),
+            ("see C:\\temp", "file path"),
+            ("addr ::1 here", "IP address"),
+            ("addr 999.1.1.1 here", "IP address"),
+        ]
+        for text, kind in cases:
+            f = guard.leak_findings(text, {})
+            self.assertIn(kind, f, text)
+            for v in ("pat@acme.example", "1234567", "someone"):
+                self.assertNotIn(v, " ".join(f))
+
+    def test_leak_clean_text(self):
+        self.assertEqual(guard.leak_findings("Everything is fine, 12345 ok.", {}), [])
+
+    def test_config_patterns_and_words(self):
+        s = {"leak_patterns": [r"SECRET-\d+"], "leak_words": ["seat"]}
+        self.assertTrue(guard.leak_findings("SECRET-9", s))
+        self.assertIn("word 'seat'", guard.leak_findings("The SEAT is up", s))
+        self.assertEqual(guard.leak_findings("seated", s), [])
+        r = self.check(["security@acme.example"], "findings", text="SECRET-9", settings=s)
+        self.assertFalse(r.ok)
+        self.assertNotIn("SECRET-9", " ".join(r.reasons))
+
+    def test_bad_config_pattern_fails_closed(self):
+        f = guard.leak_findings("hello", {"leak_patterns": ["("]})
+        self.assertTrue(f)
+
+    def test_client_clean_ok_and_nudge_refused(self):
+        self.assertTrue(self.check(["security@acme.example"], "findings", text="All quiet.").ok)
+        self.assertFalse(self.check(["security@acme.example"], "nudge").ok)
+
+    def test_client_reply_needs_approved(self):
+        self.assertFalse(self.check(["security@acme.example"], "reply").ok)
+        self.assertTrue(self.check(["security@acme.example"], "reply", approved="ok").ok)
+
+    def test_leak_check_not_applied_to_owner(self):
+        self.assertTrue(self.check(["owner@example.com"], "findings", text="from 203.0.113.9").ok)
+
+    def test_client_from_senders_allowlist(self):
+        self.assertIn("lee@acme.example", self.rec["clients"])
+        self.assertIn("ops@acme.example", self.rec["clients"])
+        self.assertNotIn("bad@acme.example", self.rec["clients"])
+        self.assertEqual(guard.audience_of(self.rec, "Lee@Acme.Example"), "client")
+        self.assertTrue(self.check(["lee@acme.example"], "quiet", text="fine").ok)
+
+    def test_senders_allowlist_missing_or_malformed(self):
+        self.assertEqual(guard.senders_allowlist("/nonexistent/senders.md"), [])
+        d = make_seat()
+        p = os.path.join(d, "context", "senders.md")
+        with open(p, "wb") as f:
+            f.write(b"\xff\xfe\x00junk")
+        self.assertEqual(guard.senders_allowlist(p), [])
+
+    def test_agent_nudge_ok_findings_refused(self):
+        self.assertTrue(self.check(["claude-dev@example.com"], "nudge").ok)
+        self.assertTrue(self.check(["claude-dev@example.com"], "reply").ok)
+        self.assertFalse(self.check(["claude-dev@example.com"], "findings").ok)
+
+    def test_unknown_kind_refused(self):
+        self.assertFalse(self.check(["owner@example.com"], "bogus").ok)
+
+    def test_audience_of(self):
+        self.assertEqual(guard.audience_of(self.rec, "owner2@example.net"), "owner")
+        self.assertEqual(guard.audience_of(self.rec, "claude-dev@example.com"), "agent")
+        self.assertIsNone(guard.audience_of(self.rec, "x@example.org"))
+        self.assertIsNone(guard.audience_of(self.rec, "garbage"))
+
+    def test_load_recipients_errors(self):
+        with self.assertRaises(ValueError):
+            guard.load_recipients(tempfile.mkdtemp(prefix="guard-test-"))
+        with self.assertRaises(ValueError):
+            guard.load_recipients(make_seat(raw="{not json"))
+        with self.assertRaises(ValueError):
+            guard.load_recipients(make_seat(raw="[]"))
+        with self.assertRaises(ValueError):
+            guard.load_recipients(make_seat(raw='{"owner": "owner@example.com"}'))
+
+    def test_load_recipients_normalizes_and_dedupes(self):
+        rec = guard.load_recipients(make_seat({
+            "owner": ["Owner <OWNER@example.com>", "owner@example.com", "junk"],
+            "always_cc": "Boss@Example.com"}))
+        self.assertEqual(rec["owner"], ["owner@example.com"])
+        self.assertEqual(rec["always_cc"], "boss@example.com")
+        self.assertEqual(rec["clients"], [])
+
+    def test_address_in_two_audiences_is_config_error(self):
+        seat = make_seat({"owner": ["a@example.com"], "correspondents": ["A@example.com"]})
+        with self.assertRaises(ValueError) as cm:
+            guard.load_recipients(seat)
+        self.assertIn("owner", str(cm.exception))
+        self.assertIn("correspondents", str(cm.exception))
+        self.assertNotIn("a@example.com", str(cm.exception))
+
+    def test_refused_verbs(self):
+        self.assertTrue(guard.is_refused_verb("forward_message"))
+        self.assertFalse(guard.is_refused_verb("send_message"))
+        self.assertEqual(len(guard.REFUSED_VERBS), 5)
+
+
+class LeakKindsTests(unittest.TestCase):
+    def test_leak_kinds(self):
+        self.assertEqual(mask.leak_kinds("a 203.0.113.9 and pat@acme.example"), ["IP address", "email address"])
+        self.assertEqual(mask.leak_kinds("nothing here"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
