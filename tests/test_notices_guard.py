@@ -39,6 +39,10 @@ SENDERS = """# Senders
 """
 
 
+APPROVED_SEAT = "2026-12-03T17:20Z seat"
+APPROVED_MAIL = "2026-12-03T17:20Z mail:<abc123@example.com>"
+
+
 def make_seat(recipients=RECIPIENTS, senders=SENDERS, raw=None):
     d = tempfile.mkdtemp(prefix="guard-test-")
     os.makedirs(os.path.join(d, "context"))
@@ -109,7 +113,7 @@ class GuardTests(unittest.TestCase):
     def test_correspondent_reply_needs_approved(self):
         self.assertFalse(self.check(["pat@acme.example"], "reply").ok)
         self.assertFalse(self.check(["pat@acme.example"], "reply", approved="  ").ok)
-        self.assertTrue(self.check(["pat@acme.example"], "reply", approved="ross ok 12").ok)
+        self.assertTrue(self.check(["pat@acme.example"], "reply", approved=APPROVED_SEAT).ok)
 
     def test_client_leak_refused(self):
         r = self.check(["security@acme.example"], "findings", text="login from 203.0.113.9 today")
@@ -156,7 +160,7 @@ class GuardTests(unittest.TestCase):
 
     def test_client_reply_needs_approved(self):
         self.assertFalse(self.check(["security@acme.example"], "reply").ok)
-        self.assertTrue(self.check(["security@acme.example"], "reply", approved="ok").ok)
+        self.assertTrue(self.check(["security@acme.example"], "reply", approved=APPROVED_SEAT).ok)
 
     def test_leak_check_not_applied_to_owner(self):
         self.assertTrue(self.check(["owner@example.com"], "findings", text="from 203.0.113.9").ok)
@@ -202,11 +206,79 @@ class GuardTests(unittest.TestCase):
 
     def test_load_recipients_normalizes_and_dedupes(self):
         rec = guard.load_recipients(make_seat({
-            "owner": ["Owner <OWNER@example.com>", "owner@example.com", "junk"],
+            "owner": ["Owner <OWNER@example.com>", "owner@example.com"],
             "always_cc": "Boss@Example.com"}))
         self.assertEqual(rec["owner"], ["owner@example.com"])
         self.assertEqual(rec["always_cc"], "boss@example.com")
         self.assertEqual(rec["clients"], [])
+
+    def test_invalid_entries_and_always_cc_raise(self):
+        for bad in ("boss(at)example.com", "boss@example.com, x@example.com"):
+            with self.assertRaises(ValueError) as cm:
+                guard.load_recipients(make_seat({"owner": ["owner@example.com"], "always_cc": bad}))
+            self.assertNotIn(bad, str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            guard.load_recipients(make_seat({"owner": ["owner@example.com", "junk"]}))
+        self.assertIn("owner", str(cm.exception))
+        self.assertNotIn("junk", str(cm.exception))
+        rec = guard.load_recipients(make_seat({"owner": ["owner@example.com"], "always_cc": ""}))
+        self.assertIsNone(rec["always_cc"])
+
+    def test_sendcheck_to_is_normalized(self):
+        r = self.check(["Pat Lee <Pat@Acme.Example>"], "ack")
+        self.assertEqual(r.to, ["pat@acme.example"])
+        self.assertEqual(self.check(["stranger@example.org"], "ack").to, [])
+
+    def test_normalize_rejects_smuggling(self):
+        bad = ["a@example.com, b@example.com", "a@example.com;b@example.com", "a@example.com\r\nBcc: x@example.net",
+               "x@evil.example <a@example.com>", "Name, Other <a@example.com>", "Name) <a@example.com>",
+               "a@example.com>", "<a@example.com> junk", "<a@example.com><b@example.com>",
+               "pat@\u212Aacme.example", "pat@acme.example\x00", "a\x07@example.com", "pat@Ünï.example"]
+        for b in bad:
+            self.assertIsNone(guard.normalize_address(b), repr(b))
+        self.assertEqual(guard.normalize_address("<a@example.com>"), "a@example.com")
+        self.assertEqual(guard.normalize_address('"Pat Lee" <A@Example.com>'), "a@example.com")
+
+    def test_kelvin_sign_not_folded(self):
+        self.assertFalse(self.check(["pat@\u212Aacme.example"], "ack").ok)
+
+    def test_senders_ignores_comments_and_fences(self):
+        md = """## Allowlisted
+
+| a |
+|---|
+| real@acme.example |
+<!--
+| hidden@acme.example |
+-->
+| x@acme.example | <!-- one-line --> |
+| <!-- start
+| also-hidden@acme.example |
+end --> | y |
+```
+| fenced@acme.example |
+```
+| after@acme.example |
+"""
+        d = make_seat(senders=md)
+        got = guard.senders_allowlist(os.path.join(d, "context", "senders.md"))
+        self.assertEqual(got, ["real@acme.example", "x@acme.example", "after@acme.example"])
+
+    def test_subject_in_text_is_leak_checked(self):
+        r = self.check(["security@acme.example"], "findings", text="Login from 203.0.113.9\nAll quiet.")
+        self.assertFalse(r.ok)
+
+    def test_approved_structure(self):
+        for ok in (APPROVED_SEAT, APPROVED_MAIL):
+            self.assertTrue(self.check(["pat@acme.example"], "reply", approved=ok).ok, ok)
+        for bad in ("ross ok 12", " ", "", "2026-12-03T17:20Z seat ", "2026-12-03T17:20Z  seat",
+                    "2026-12-03T17:20Z mail:", "2026-12-03 17:20 seat", "2026-12-03T17:20Z seat\n"):
+            self.assertFalse(self.check(["pat@acme.example"], "reply", approved=bad).ok, repr(bad))
+
+    def test_leak_scan_for_every_non_owner_audience(self):
+        self.assertFalse(self.check(["claude-dev@example.com"], "nudge", text="from 203.0.113.9").ok)
+        self.assertFalse(self.check(["pat@acme.example"], "ack", text="from 203.0.113.9").ok)
+        self.assertTrue(self.check(["claude-dev@example.com"], "nudge", text="check inbox").ok)
 
     def test_address_in_two_audiences_is_config_error(self):
         seat = make_seat({"owner": ["a@example.com"], "correspondents": ["A@example.com"]})

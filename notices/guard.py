@@ -2,13 +2,16 @@
 
 Stdlib only. ``check_send`` is pure: it decides, it never sends. Refusal reasons name addresses
 (the caller already holds them) but name a leak by KIND only, never by the matched value.
+
+``approved`` is an attested audit record, not an authorization boundary: the agent writes it
+itself. The boundary for substantive replies is draft-show-send plus the owner's always-cc. It must
+still be structured: ``<UTC minute>Z seat`` or ``<UTC minute>Z mail:<message-id>``.
 """
 import json
 import os
 import re
 import sys
 from dataclasses import dataclass, field
-from email.utils import parseaddr
 from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -41,15 +44,35 @@ def is_refused_verb(verb: str) -> bool:
     return verb in REFUSED_VERBS
 
 
+_APPROVED = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z (seat|mail:\S+)\Z")
+_BAD_ADDR = re.compile(r'[\s<>,;()"\\\[\]:]')
+
+
 def normalize_address(s) -> Optional[str]:
-    """``"Pat Lee <Pat@Acme.Example>"`` -> ``"pat@acme.example"``; None when it is not one address."""
-    if not isinstance(s, str):
+    """``"Pat Lee <Pat@Acme.Example>"`` -> ``"pat@acme.example"``.
+
+    Accepts exactly one bare addr-spec or one ``Name <addr-spec>``; anything else (lists, ``,``/``;``,
+    CR/LF or other control characters, non-ASCII, an ``@``, ``,``, ``;`` or ``)`` outside the angle
+    brackets) is None.
+    """
+    if not isinstance(s, str) or not s.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in s):
         return None
-    addr = parseaddr(s)[1].strip().lower()
-    if addr.count("@") != 1 or re.search(r"\s", addr) or "," in addr:
+    s = s.strip()
+    if "<" in s or ">" in s:
+        i = s.find("<")
+        if i < 0 or s.count("<") != 1 or s.count(">") != 1 or not s.endswith(">"):
+            return None
+        name, addr = s[:i], s[i + 1:-1]
+        if any(c in name for c in "@,;)(<>"):
+            return None
+    else:
+        addr = s
+    if addr.count("@") != 1 or _BAD_ADDR.search(addr):
         return None
     local, _, domain = addr.partition("@")
-    return addr if local and domain else None
+    if not local or not domain:
+        return None
+    return addr.lower()
 
 
 def _dedupe(seq) -> list:
@@ -71,15 +94,37 @@ def senders_allowlist(path: str) -> list:
             lines = f.read().splitlines()
     except (OSError, ValueError):
         return []
-    out, inside = [], False
-    for line in lines:
+    out, inside, in_comment, in_fence = [], False, False, False
+    for raw_line in lines:
+        # Strip HTML comments (they may span lines) before anything else reads the line.
+        line, pos = "", 0
+        while pos < len(raw_line):
+            if in_comment:
+                end = raw_line.find("-->", pos)
+                if end < 0:
+                    pos = len(raw_line)
+                else:
+                    in_comment, pos = False, end + 3
+            else:
+                start = raw_line.find("<!--", pos)
+                if start < 0:
+                    line += raw_line[pos:]
+                    pos = len(raw_line)
+                else:
+                    line += raw_line[pos:start]
+                    in_comment, pos = True, start + 4
+        if line.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
         if line.startswith("## "):
             inside = line[3:].strip().lower() == "allowlisted"
             continue
         if not inside or not line.lstrip().startswith("|"):
             continue
         cells = line.strip().strip("|").split("|")
-        cell = re.sub(r"<!--.*?-->", "", cells[0]).strip().strip("`*").strip()
+        cell = cells[0].strip().strip("`*").strip()
         if cell:
             out.append(normalize_address(cell))
     return _dedupe(out)
@@ -101,11 +146,19 @@ def load_recipients(seat_dir: str) -> dict:
         v = raw.get(key, [])
         if not isinstance(v, list):
             raise ValueError("recipients.json: %r must be a list of addresses" % key)
-        rec[key] = _dedupe(normalize_address(a) for a in v)
+        norm = [normalize_address(a) for a in v]
+        if any(n is None for n in norm):
+            raise ValueError("recipients.json: %r holds an entry that is not a valid address" % key)
+        rec[key] = _dedupe(norm)
     cc = raw.get("always_cc")
     if cc is not None and not isinstance(cc, str):
         raise ValueError("recipients.json: 'always_cc' must be an address or null")
-    rec["always_cc"] = normalize_address(cc) if cc else None
+    if cc:
+        rec["always_cc"] = normalize_address(cc)
+        if rec["always_cc"] is None:
+            raise ValueError("recipients.json: 'always_cc' is not a valid address")
+    else:
+        rec["always_cc"] = None
     sms = raw.get("sms_numbers", [])
     if not isinstance(sms, list):
         raise ValueError("recipients.json: 'sms_numbers' must be a list")
@@ -170,18 +223,23 @@ def leak_findings(text: str, settings: dict) -> list:
 
 @dataclass
 class SendCheck:
+    """Callers send ONLY ``to`` and ``cc`` from here (normalized, validated), never the raw strings.
+    On a refusal ``to`` is empty."""
     ok: bool
     audience: Optional[str] = None
+    to: list = field(default_factory=list)
     cc: list = field(default_factory=list)
     reasons: list = field(default_factory=list)
 
 
 def check_send(recipients, settings, to, cc, kind, text, approved=None) -> SendCheck:
+    """Decide a send. ``text`` must be the subject, a newline, then the body, so the leak check
+    sees the subject too. ``approved`` must match ``<YYYY-MM-DDTHH:MMZ> seat`` or ``... mail:<id>``."""
     reasons = []
     to_n = [(a, normalize_address(a)) for a in (to or [])]
     cc_n = [(a, normalize_address(a)) for a in (cc or [])]
     if not to_n:
-        return SendCheck(False, None, [], ["no recipient"])
+        return SendCheck(False, None, [], [], ["no recipient"])
     if kind not in KINDS:
         reasons.append("unknown kind %r" % (kind,))
 
@@ -209,15 +267,17 @@ def check_send(recipients, settings, to, cc, kind, text, approved=None) -> SendC
         if kind in KINDS:
             if kind not in _ALLOWED[audience]:
                 reasons.append("kind %r is not allowed for the %s audience" % (kind, audience))
-            if kind in _NEEDS_APPROVAL.get(audience, ()) and not (approved and str(approved).strip()):
-                reasons.append("a %s %s needs an approval" % (audience, kind))
-        if audience == "client":
+            if kind in _NEEDS_APPROVAL.get(audience, ()) and not (isinstance(approved, str) and _APPROVED.match(approved)):
+                reasons.append("a %s %s needs an approval of the form '<UTC minute>Z seat' or "
+                               "'<UTC minute>Z mail:<message-id>'" % (audience, kind))
+        if audience != "owner":
             for k in leak_findings(text, settings):
-                reasons.append("client text contains %s" % k)
+                reasons.append("%s text contains %s" % (audience, k))
 
     final_cc = _dedupe(n for _, n in cc_n if n)
     final_cc = [a for a in final_cc if a not in [n for _, n in to_n]]
     ac = recipients.get("always_cc")
     if ac and ac not in final_cc and ac not in [n for _, n in to_n]:
         final_cc.append(ac)
-    return SendCheck(not reasons, audience, final_cc, reasons)
+    to_final = _dedupe(n for _, n in to_n if n) if not reasons else []
+    return SendCheck(not reasons, audience, to_final, final_cc, reasons)
