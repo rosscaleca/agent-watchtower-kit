@@ -3,9 +3,18 @@
 An agent uses ``check_alignment`` to decide whether a mail really comes from the address in its
 From header. Only headers stamped by a receiving server you trust (its authserv-id is in
 ``trusted_authserv_ids``) count; any other ``Authentication-Results`` header may have been
-inserted by the sender and is ignored. Callers pass header values as strings: no MIME parsing.
+inserted by the sender. Callers pass header values as strings, TOP FIRST (in the order they
+appear in the message): no MIME parsing.
 
-Rule (fail closed): the mail is ok only when, across the trusted headers,
+A sender can also forge a header carrying a trusted authserv-id, and not every MTA strips those.
+So only the first ``trusted_count`` headers in the list are considered (default 1, the one header
+your MTA stamps on top), and each of them must carry a trusted authserv-id or the result is not
+ok. Everything below them is ignored, even if it claims a trusted id. A deployment whose MTA adds
+more than one Authentication-Results header sets ``trusted_count`` to match.
+
+A header whose quotes or comments are unbalanced is garbage and never contributes a pass.
+
+Rule (fail closed): the mail is ok only when, across the considered headers,
   * at least one ``dkim=pass`` is aligned with the From domain (``header.d``, or the domain of
     ``header.i``, equals it; with ``relaxed=True`` a subdomain of it also qualifies), and
   * at least one ``dmarc=pass`` carries ``header.from`` equal to the From domain, and
@@ -29,7 +38,10 @@ class AuthCheck:
 
 
 def _strip_comments(s):
-    """Drop RFC 5322 comments (nested parentheses), leaving quoted strings intact."""
+    """Drop RFC 5322 comments (nested parentheses), leaving quoted strings intact.
+
+    Raises ValueError if a quote or comment is left open (or a ')' is stray): such a header is
+    garbage, and ``parse`` turns that into ``("", [])``."""
     out, depth, quoted, i = [], 0, False, 0
     while i < len(s):
         c = s[i]
@@ -47,18 +59,28 @@ def _strip_comments(s):
             out.append(c)
         elif c == "(":
             depth += 1
-        elif c == ")" and depth:
+        elif c == ")":
+            if not depth:
+                raise ValueError("stray ')'")
             depth -= 1
         elif depth == 0:
             out.append(c)
         i += 1
+    if quoted or depth:
+        raise ValueError("unbalanced quote or comment")
     return "".join(out)
 
 
 def _split(s, sep):
     """Split on ``sep`` outside quoted strings; ``sep=None`` splits on whitespace."""
-    parts, cur, quoted = [], [], False
-    for c in s:
+    # Same quoted-string rule as _strip_comments: a backslash escapes the next character.
+    parts, cur, quoted, i = [], [], False, 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            cur.append(s[i:i + 2])
+            i += 2
+            continue
         if c == '"':
             quoted = not quoted
         if not quoted and ((c.isspace() and sep is None) or c == sep):
@@ -66,6 +88,7 @@ def _split(s, sep):
             cur = []
         else:
             cur.append(c)
+        i += 1
     parts.append("".join(cur))
     return [p.strip() for p in parts if p.strip()]
 
@@ -145,24 +168,38 @@ def _signing_domain(props):
     return ""
 
 
-def check_alignment(from_header, authres_headers, trusted_authserv_ids, relaxed=False):
-    """Decide whether the mail is authenticated as coming from the From header's domain."""
+def check_alignment(from_header, authres_headers, trusted_authserv_ids, relaxed=False,
+                    trusted_count=1):
+    """Decide whether the mail is authenticated as coming from the From header's domain.
+
+    ``authres_headers`` must be top-first; only the first ``trusted_count`` are considered and
+    each must carry a trusted authserv-id (see the module docstring).
+    """
     domain, problem = _from_domain(from_header)
     if problem:
         return AuthCheck(False, "", [problem])
+    if (isinstance(trusted_count, bool) or not isinstance(trusted_count, int)
+            or trusted_count < 1):
+        return AuthCheck(False, domain, ["trusted_count must be a positive integer"])
+    if not isinstance(authres_headers, (list, tuple)):
+        return AuthCheck(False, domain, [NO_TRUSTED])
     try:
         trusted = {t.strip().lower() for t in trusted_authserv_ids if isinstance(t, str) and t.strip()}
-        headers = [h for h in authres_headers if isinstance(h, str)]
     except TypeError:
         return AuthCheck(False, domain, [NO_TRUSTED])
 
     results = []
-    for h in headers:
-        authserv, res = parse(h)
-        if authserv and authserv in trusted:
-            results.extend(res)
-    if not results:
+    window = list(authres_headers[:trusted_count])
+    if not window:
         return AuthCheck(False, domain, [NO_TRUSTED])
+    for n, h in enumerate(window):
+        authserv, res = parse(h)
+        if not authserv or authserv not in trusted:
+            if n == 0:
+                return AuthCheck(False, domain, [NO_TRUSTED])
+            return AuthCheck(False, domain, [
+                "Authentication-Results header %d is not from a trusted server" % (n + 1)])
+        results.extend(res)
 
     reasons = []
     dkim_ok = False

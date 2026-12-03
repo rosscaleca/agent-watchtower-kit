@@ -45,6 +45,26 @@ class ParseTests(unittest.TestCase):
         _, results = authres.parse("mx.example.com; dkim=pass (a (b) c) header.d=acme.example")
         self.assertEqual(results[0]["props"]["header.d"], "acme.example")
 
+    SMUGGLE = (
+        'mx.example.com; dkim=fail reason="x\\"; dkim=pass header.d=acme.example; '
+        'dmarc=pass header.from=acme.example; z=\\"y" header.d=evil.example'
+    )
+    SMUGGLE_MAILFROM = (
+        'mx.example.com; spf=pass smtp.mailfrom="a\\"; dkim=pass header.d=acme.example; '
+        'dmarc=pass header.from=acme.example; b=\\""@evil.example'
+    )
+
+    def test_escaped_quote_cannot_smuggle_results(self):
+        _, results = authres.parse(self.SMUGGLE)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["result"], "fail")
+        _, results = authres.parse(self.SMUGGLE_MAILFROM)
+        self.assertEqual([r["method"] for r in results], ["spf"])
+
+    def test_escaped_quote_smuggle_is_not_ok(self):
+        for h in (self.SMUGGLE, self.SMUGGLE_MAILFROM):
+            self.assertFalse(authres.check_alignment(FROM, [h], TRUSTED).ok)
+
     def test_parse_none_and_garbage_never_raise(self):
         self.assertEqual(authres.parse("mx.example.com; none"), ("mx.example.com", []))
         for junk in ("", ";;;", "(((", '"', None, 42):
@@ -54,8 +74,9 @@ class ParseTests(unittest.TestCase):
 
 
 class AlignmentTests(unittest.TestCase):
-    def check(self, headers, relaxed=False, from_header=FROM, trusted=TRUSTED):
-        return authres.check_alignment(from_header, headers, trusted, relaxed=relaxed)
+    def check(self, headers, relaxed=False, from_header=FROM, trusted=TRUSTED, count=1):
+        return authres.check_alignment(
+            from_header, headers, trusted, relaxed=relaxed, trusted_count=count)
 
     def test_pass_strict(self):
         r = self.check([ar()])
@@ -90,8 +111,49 @@ class AlignmentTests(unittest.TestCase):
         self.assertFalse(r.ok)
 
     def test_forged_header_from_untrusted_authserv_ignored(self):
-        r = self.check([ar(server="evil.example"), ar(dkim="fail")])
+        # The real (top) header says dkim=fail; a forged lower header with the trusted id
+        # says pass. Only the top header counts.
+        r = self.check([ar(dkim="fail"), ar()])
         self.assertFalse(r.ok)
+
+    def test_top_header_from_untrusted_authserv_is_not_ok(self):
+        # An untrusted header on top is not skipped to reach a trusted one below it.
+        r = self.check([ar(server="evil.example"), ar()])
+        self.assertFalse(r.ok)
+        self.assertIn("no Authentication-Results from a trusted server", r.reasons)
+
+    def test_trusted_count_two_combines_headers(self):
+        h = [ar(dkim="fail", d="relay.example", dmarc="pass"), ar()]
+        self.assertFalse(self.check(h).ok)
+        self.assertTrue(self.check(h, count=2).ok)
+
+    def test_trusted_count_two_needs_both_trusted(self):
+        r = self.check([ar(), ar(server="evil.example")], count=2)
+        self.assertFalse(r.ok)
+        self.assertTrue(any("header 2" in x for x in r.reasons), r.reasons)
+
+    def test_trusted_count_ignores_headers_below_window(self):
+        self.assertFalse(self.check([ar(dkim="fail"), ar(dkim="fail"), ar()], count=2).ok)
+
+    def test_bad_trusted_count(self):
+        for bad in (0, -1, "1", None, True):
+            self.assertFalse(self.check([ar()], count=bad).ok)
+
+    def test_unbalanced_quote_or_comment_is_garbage(self):
+        bad = (
+            'mx.example.com; spf=pass smtp.mailfrom="a; dkim=pass header.d=acme.example; '
+            'dmarc=pass header.from=acme.example',
+            'mx.example.com; spf=pass smtp.mailfrom=(a dkim=pass header.d=acme.example; '
+            'dmarc=pass header.from=acme.example',
+            'mx.example.com; dkim=pass reason="x header.d=acme.example; '
+            'dmarc=pass header.from=acme.example',
+            'mx.example.com; dkim=pass reason=(x header.d=acme.example; '
+            'dmarc=pass header.from=acme.example',
+            ar() + ")",
+        )
+        for h in bad:
+            self.assertEqual(authres.parse(h), ("", []), h)
+            self.assertFalse(self.check([h]).ok, h)
 
     def test_untrusted_pass_does_not_rescue_trusted_fail_or_absence(self):
         r = self.check([ar(server="evil.example")])
@@ -114,7 +176,7 @@ class AlignmentTests(unittest.TestCase):
     def test_multiple_trusted_headers_one_aligned_pass_is_ok(self):
         # Rule: a trusted aligned dkim=pass plus a trusted dmarc=pass is enough; a trusted
         # dkim=fail on another signature does not veto it.
-        r = self.check([ar(dkim="fail", d="relay.example", dmarc="pass"), ar()])
+        r = self.check([ar(dkim="fail", d="relay.example", dmarc="pass"), ar()], count=2)
         self.assertTrue(r.ok, r.reasons)
 
     def test_two_signatures_in_one_header(self):
@@ -125,7 +187,7 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(self.check([h]).ok)
 
     def test_trusted_dmarc_fail_vetoes_a_dmarc_pass(self):
-        r = self.check([ar(dmarc="fail"), ar()])
+        r = self.check([ar(dmarc="fail"), ar()], count=2)
         self.assertFalse(r.ok)
 
     def test_quoted_property_values(self):
