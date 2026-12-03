@@ -154,11 +154,31 @@ class ExamplesRender(unittest.TestCase):
 
     def test_settings_example_denies_the_raw_send_verbs_and_list_edits(self):
         deny = load(os.path.join(TEMPLATE, "settings.example.json"))["permissions"]["deny"]
-        for verb in ("send_message", "reply_to_message", "forward_message", "send_draft"):
-            self.assertIn("Bash(%s %s:*)" % (" ".join(WRAPPER), verb), deny)
-        for tool in ("Edit", "Write"):
-            for name in ("recipients.json", "notices.json"):
-                self.assertIn("%s(/context/%s)" % (tool, name), deny)
+        # A leading "*" catches path and interpreter variants ("python3 bin/…", "./bin/…").
+        for cli in ("mail_cli.py", "inbox_cli.py"):
+            for verb in ("send_message", "reply_to_message", "forward_message", "send_draft"):
+                self.assertIn("Bash(*%s %s*)" % (cli, verb), deny)
+        for name in ("recipients.json", "notices.json"):
+            self.assertIn("Edit(/context/%s)" % name, deny)
+        # Claude Code checks every file-writing tool (Write included) against Edit(path) rules and
+        # never matches a Write(path) rule, so one here would only look like protection.
+        self.assertEqual([r for r in deny if r.startswith("Write(")], [])
+
+    def test_the_seat_sends_only_through_notify(self):
+        with open(os.path.join(TEMPLATE, "CLAUDE.md"), encoding="utf-8") as f:
+            claude = f.read()
+        escalations = claude.split("## Escalations", 1)[1].split("\n## ", 1)[0]
+        tools = claude.split("## Tools", 1)[1].split("\n## ", 1)[0]
+        for part in (escalations, tools):
+            self.assertIn("notices/notify.py", part)
+        self.assertIn("sent+verified", escalations)
+        self.assertNotIn("context/client.md", escalations)   # recipients come from recipients.json
+        self.assertRegex(tools, r"(?is)never call.{0,80}send,\s+reply,\s+forward\s+or\s+draft\s+verbs")
+        with open(os.path.join(TEMPLATE, "README.md"), encoding="utf-8") as f:
+            prereq = f.read().split("## Prerequisites", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("bin/mail_cli.py", prereq)
+        self.assertIn("notices/guard.py", prereq)
+        self.assertIn("sent+verified", prereq)
 
 
 class ReservedNames(unittest.TestCase):

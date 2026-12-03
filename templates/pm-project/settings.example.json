@@ -1,14 +1,16 @@
 {
   "permissions": {
     "deny": [
-      "Bash(python3 -I bin/mail_cli.py send_message:*)",
-      "Bash(python3 -I bin/mail_cli.py reply_to_message:*)",
-      "Bash(python3 -I bin/mail_cli.py forward_message:*)",
-      "Bash(python3 -I bin/mail_cli.py send_draft:*)",
+      "Bash(*mail_cli.py send_message*)",
+      "Bash(*mail_cli.py reply_to_message*)",
+      "Bash(*mail_cli.py forward_message*)",
+      "Bash(*mail_cli.py send_draft*)",
+      "Bash(*inbox_cli.py send_message*)",
+      "Bash(*inbox_cli.py reply_to_message*)",
+      "Bash(*inbox_cli.py forward_message*)",
+      "Bash(*inbox_cli.py send_draft*)",
       "Edit(/context/recipients.json)",
-      "Write(/context/recipients.json)",
-      "Edit(/context/notices.json)",
-      "Write(/context/notices.json)"
+      "Edit(/context/notices.json)"
     ]
   }
 }

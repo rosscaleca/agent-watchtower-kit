@@ -21,7 +21,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-_FENCE = re.compile(r"^\s{0,3}(```|~~~)")
+_FENCE_OPEN = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_FENCE_CLOSE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
 _CODE_SPAN = re.compile(r"(`+).+?\1")
 _LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$")
@@ -44,14 +45,23 @@ def github_slug(text):
 
 
 def _lines_outside_fences(path):
+    """``(line number, line)`` for every line outside a fenced code block. As in CommonMark, a fence
+    closes only on a line holding nothing but the opener's character, at least as many of them as
+    the opener, and spaces: ``"``` text"`` or a ``~~~`` inside a backtick fence is fence content."""
     with open(path, encoding="utf-8") as f:
-        fenced = False
+        opener = None
         for n, line in enumerate(f, 1):
-            if _FENCE.match(line):
-                fenced = not fenced
-                continue
-            if not fenced:
-                yield n, line.rstrip("\n")
+            line = line.rstrip("\n")
+            if opener is None:
+                m = _FENCE_OPEN.match(line)
+                if m:
+                    opener = m.group(1)
+                    continue
+                yield n, line
+            else:
+                m = _FENCE_CLOSE.match(line)
+                if m and m.group(1)[0] == opener[0] and len(m.group(1)) >= len(opener):
+                    opener = None
 
 
 def anchors_of(path):
@@ -167,6 +177,29 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(len(problems), 2, problems)
         self.assertIn("c.md -> no such file", problems[0])
         self.assertIn("#nope", problems[1])
+
+    def test_a_fence_closes_only_on_a_bare_matching_line(self):
+        # CommonMark: a closing fence is the opener's character, at least as long, then only spaces.
+        # "``` trailing text", "~~~" under a backtick fence and a shorter run are all fence content,
+        # so the links and headings after them stay inside the still-open block. A docs page once
+        # ended a fence with "``` <sentence>", and GitHub rendered the rest of the page as code.
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        with open(os.path.join(d, "b.md"), "w", encoding="utf-8") as f:
+            f.write("# Real heading\n")
+        a = os.path.join(d, "a.md")
+        with open(a, "w", encoding="utf-8") as f:
+            f.write("# Top\n"
+                    "```json\n{}\n``` trailing text\n[inside](missing.md)\n## Not a heading\n"
+                    "~~~\n[still inside](missing.md)\n```   \n"
+                    "[live](b.md#real-heading)\n"
+                    "````\n```\n[in long](missing.md)\n````\n"
+                    "~~~~\n[in tilde](missing.md)\n~~~~ \n"
+                    "[live too](#top)\n")
+        problems, n_links, n_anchors = check(d, [a])
+        self.assertEqual(problems, [])
+        self.assertEqual((n_links, n_anchors), (2, 2))
+        self.assertEqual(anchors_of(a), {"top"})
 
 
 class DocsLinkTests(unittest.TestCase):

@@ -66,16 +66,20 @@ together.
 
 `settings.example.json` holds project-level `permissions.deny` rules:
 
-- direct Bash calls to the wrapper's send verbs (`send_message`,
-  `reply_to_message`, `forward_message`, `send_draft`), so the agent sends
-  only through `notices/notify.py`. notify.py runs the wrapper as its own
-  subprocess, which these rules do not reach;
-- Edit and Write on `context/recipients.json` and `context/notices.json`,
-  the files the guard takes its policy from.
+- direct Bash calls to the send verbs (`send_message`, `reply_to_message`,
+  `forward_message`, `send_draft`) of the wrapper (`mail_cli.py`) and of
+  the raw inbox CLI (`inbox_cli.py`), so the agent sends only through
+  `notices/notify.py`. notify.py runs the wrapper as its own subprocess,
+  which these rules do not reach. The leading `*` in each rule catches
+  path and interpreter variants (`python3 bin/…`, `./bin/…`);
+- `Edit` on `context/recipients.json` and `context/notices.json`, the files
+  the guard takes its policy from. Claude Code checks every file-writing
+  tool, Write included, against `Edit(path)` rules; a `Write(path)` rule
+  is accepted but never matched, so the template has none.
 
-They are a second layer, not the boundary. A rule matches a command as
-written, so a differently spelled call gets past it, and Bash can still
-reach both files. The boundary is the wrapper holding the credential
+They are a second layer, not the boundary. A rule matches the command
+text, so a call spelled another way (through another interpreter or a
+script, say) gets past it, and Bash can still reach both files. The boundary is the wrapper holding the credential
 ([outbound guards](../../docs/agent-email.md#outbound-guards)); the owner's
 always-cc makes what is sent seen. Sends through a connector (an SMS or mail
 tool) are guarded at host level, not here: `just outbound-guard <absolute
@@ -92,6 +96,7 @@ path of the host config>` prints that block for `~/.claude/settings.json`
    Jira block).
 3. inbox-cli cloned at `{{INBOX_CLI}}` with a key that can read AND send from
    `{{INBOX_ID}}`; prove it with a `list_threads` call before first session.
+   The session reads with it and never sends with it directly.
 4. `ln -sfn ~/Development/Agent-Watchtower/skill/wake-watchers ~/.claude/skills/`
    (and `client-intake` likewise).
 5. A tmux window for the client, cwd this directory, session started with the
@@ -108,6 +113,13 @@ path of the host config>` prints that block for `~/.claude/settings.json`
    source at that SHA. This gate covers exactly those three rules. Missing,
    placeholder, or unverifiable evidence fails the instantiation: the PM is
    **not live**.
+7. The seat's mail wrapper `bin/mail_cli.py` is present in this directory
+   and imports `notices/guard.py` ([the send command](../../docs/notices.md#the-send-command)),
+   `context/recipients.json` and `context/notices.json` are filled in, and
+   one owner notice has passed both ways: a `--preview` through
+   `notices/notify.py`, then a send that printed `sent+verified: id=…` and
+   arrived, with the always-cc. Until both pass, the seat has no verified
+   way to escalate and is **not live**.
 
 ## Acceptance test (run once per instantiation, before go-live)
 
@@ -115,5 +127,5 @@ An allowlisted sender emails `{{INBOX_ADDRESS}}` a bug with the four
 essentials → the session files a `{{JIRA_PROJECT}}` ticket labeled
 `client-intake` carrying provenance (sender, thread id, timestamp,
 `auth=pass`) → the sender gets an ack with the ticket link and no
-commitments → next morning's `morning-digest` wake produces a digest that
+commitments, sent through `notices/notify.py` (`sent+verified`) → next morning's `morning-digest` wake produces a digest that
 names the ticket by id. Anything less is not live.

@@ -114,7 +114,7 @@ An escalation is a sent and verified mail with a message id. "Alerted the owner"
 
 ## The seat's files
 
-A seat keeps two files for its notices, beside its sender list. Both change only on the owner's typed word, and the project's `.claude/settings.json` denies Edit and Write on them as a second layer ([what the guards do not stop](agent-email.md#what-the-guards-do-not-stop)). Templates: [`notices.example.json`](../templates/pm-project/context/notices.example.json) and [`recipients.example.json`](../templates/pm-project/context/recipients.example.json).
+A seat keeps two files for its notices, beside its sender list. Both change only on the owner's typed word, and the project's `.claude/settings.json` denies edits to them (`Edit(path)` rules, which cover the Write tool too) as a second layer ([what the guards do not stop](agent-email.md#what-the-guards-do-not-stop)). Templates: [`notices.example.json`](../templates/pm-project/context/notices.example.json) and [`recipients.example.json`](../templates/pm-project/context/recipients.example.json).
 
 ### `context/notices.json`
 
@@ -139,7 +139,9 @@ The SMS policy is not here. It lives in the outbound guard's host config, outsid
 ```json
 {"owner": ["owner@example.com"], "clients": ["security-reports@acme.example"],
  "always_cc": "owner@example.com", "client_senders_file": "context/senders.md"}
-``` The [outbound guards](agent-email.md#outbound-guards) say what each audience may receive.
+```
+
+The [outbound guards](agent-email.md#outbound-guards) say what each audience may receive.
 
 ### The send command
 
