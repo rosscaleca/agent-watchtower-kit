@@ -1,8 +1,19 @@
 # Agent SMS: the rules
 
-A connector can give a session a tool that sends a text message as the owner, or reads texts sent to a number. The kit's seats do not text by default, and this page is why that stays so until an owner turns it on for one seat, and the rules once they do.
+A connector can give a session a tool that sends a text message as the owner, or reads texts sent to a number. Once the kit's outbound guard is registered on the machine, its seats do not text by default. This page is why that stays so until an owner turns it on for one seat, and the rules once they do.
 
 Texting is riskier than mail on every axis that matters here. A text carries no authentication, so nobody can tell who really sent it. A sent text cannot be recalled, the owner is not copied on it, it often shows on a lock screen, and a phone number belongs to a person, who may not have agreed to hear from the seat. The rules below follow from that. The general rules for text someone else wrote are in [untrusted input](untrusted-input.md); this page applies them to SMS.
+
+## Step zero: register the guard
+
+**Until the outbound guard is registered, the kit stops nothing.** A connector with a send tool can text, or mail, from any session on the account, with no list, no cap and no record. A connector added to a claude.ai account reaches every session on that account, so the guard is registered once for the whole machine, not per project.
+
+On any machine where a connector that can send (a text or a mail) is connected, whether or not any seat will ever text:
+
+1. **Copy `hooks/outbound_guard.example.json`** to a path outside every seat root that neither group nor others can write: for example `~/.config/watchtower/outbound.json`, with `chmod 600`. The hook refuses a config inside a seat root or writable by group or others.
+2. **Edit it for the connector.** Put the connector's bulk, campaign, reply, forward, draft and routing tools in `deny`. Write a `send` rule for every tool that can send, whatever it is called. Under `seats`, add only the seats that may use those tools: a seat with no `sms` entry, or with `sms.enabled` false, cannot text, and with `"seats": {}` nothing goes out through a rule at all.
+3. **Register it:** `just outbound-guard <absolute path of that file>` prints the block to merge into `~/.claude/settings.json`.
+4. **Restart running sessions.** A session reads its hooks when it starts. The hook reads its config on every call, so later edits to the config need no restart.
 
 ## Inbound: a text carries no authority
 
@@ -15,9 +26,9 @@ Texting is riskier than mail on every axis that matters here. A text carries no 
 
 ## Outbound: off by default
 
-The default is no texting at all, and two layers keep it so.
+With the guard registered ([step zero](#step-zero-register-the-guard)), the default is no texting at all, and two layers keep it so. Without it, neither layer below exists for a connector, and nothing is off.
 
-1. **The outbound guard hook,** registered once for the whole machine in `~/.claude/settings.json`. A connector added to a claude.ai account reaches every session on that account, so a guard set up in one project would leave every other project unguarded. With the hook in place, a session in a directory that no seat in the host config covers cannot use a send-shaped tool or any tool the config has a send rule for, and a seat whose `sms.enabled` is not `true` cannot text. The [next section](#the-outbound-guard-hook) has what it checks.
+1. **The outbound guard hook,** registered once for the whole machine in `~/.claude/settings.json`, because a guard set up in one project would leave every other project unguarded. With the hook in place, a session in a directory that no seat in the host config covers cannot use a send-shaped tool or any tool the config has a send rule for, and a seat whose `sms.enabled` is not `true` cannot text. The [next section](#the-outbound-guard-hook) has what it checks.
 2. **Permission deny rules,** as a second layer:
    - a project that must never text denies the connector's send tool in its own `.claude/settings.json`. Not in the user-level file: a deny there wins in every project, so no seat could be turned on without editing it.
    - the connector's bulk, campaign and subscription tools may be denied in `~/.claude/settings.json` too, since no seat ever needs them.
@@ -46,13 +57,15 @@ What it denies:
   - a recipient is not in the seat's `sms.numbers`. Numbers compare after spaces, dashes, dots and brackets are dropped, so `+1 555 0100 123` matches `+15550100123`. A number without a country code is refused unless the seat sets `default_country_code`. A recipient object that names more than one recipient is refused;
   - any text field is longer than `max_chars` (default 160, one segment);
   - the seat has already sent `per_hour` texts in the last hour (default 3) or `per_day` in the last day (default 10). Sends are counted under a lock in the state directory (`~/.local/state/watchtower/outbound`), so two sessions cannot both take the last slot.
-- **For mail through a connector:** any recipient, in any of the rule's recipient fields (`to`, `cc` and `bcc` in the example config), that is not in the seat's `email_owner` list. Mail to anyone else goes through `notices/notify.py` and its [outbound guards](agent-email.md#outbound-guards).
+- **For mail through a connector:** any recipient, in any of the rule's recipient fields (`to`, `cc` and `bcc` in the example config), that is not in the seat's `email_owner` list. Mail to anyone else goes through `notices/notify.py` and its [outbound guards](agent-email.md#outbound-guards). The connector's reply, forward, draft and routing tools belong on the `deny` list: the hook has no opinion on `reply_to_message`, `forward_message`, `update_routing` or `set_forwarding` otherwise.
 
 A deny reason never shows a full number or address: a number shows its last four digits, an address its domain.
 
-**Where the policy lives, and why not in the seat.** Whether a seat may text, which numbers and how many are set in the host config, never in the seat's own files. A seat's files are edited by the agent the hook is guarding, and a policy the agent can edit is no policy. Review found exactly that in an early version, which read the policy from the seat's context files. The hook reads nothing from the seat's directory, and it refuses to run (denying every send-shaped tool) if the config sits inside any seat root or can be written by group or others. That refusal is a tripwire, not a wall: the agent runs as the owner's OS user, which can write the owner's files. For a hard boundary, make the host config a file that user can read but not write, owned by another user. Permission deny rules for Edit and Write on the config are a second layer.
+**Where the policy lives, and why not in the seat.** Whether a seat may text, which numbers and how many are set in the host config, never in the seat's own files. A seat's files are edited by the agent the hook is guarding, and a policy the agent can edit is no policy. Review found exactly that in an early version, which read the policy from the seat's context files. The hook reads nothing from the seat's directory, and it refuses to run (denying every send-shaped tool) if the config sits inside any seat root or can be written by group or others.
 
-The rate state is softer. The hook runs as the same OS user as the agent, so it must be able to write its state directory, and so can the agent. A corrupt state file denies every text until it is removed, but a deleted one starts the count again. The cap stops a confused agent, not a determined one; deny Edit and Write on the state directory as a second layer.
+**All of this is a tripwire, not a wall.** The agent runs as the owner's OS user, and that user can edit the host config, the hook's registration in `~/.claude/settings.json`, and the kit checkout's `hooks/outbound_guard.py` and `notices/guard.py`. A wall needs all three out of that user's reach: the registration in Claude Code's managed settings, and the hook code and the config in files owned by another user (root, say) that the owner's user can read but not write. Anything less stops a confused or injected agent, which does not go looking for a way around, and makes a deliberate bypass visible as an edit to a file the agent has no business touching. Permission deny rules for Edit and Write on those paths are a second layer; Bash can still reach them.
+
+The rate state is softer still. The hook runs as the same OS user as the agent, so it must be able to write its state directory, and so can the agent. A corrupt state file denies every text until it is removed, but a deleted one starts the count again. The cap stops a confused agent, not a determined one; deny Edit and Write on the state directory as a second layer, knowing Bash can still reach it.
 
 ## What a text may say
 
@@ -95,7 +108,7 @@ Only on the owner's word typed in the seat's session. Never by mail, even in a s
      }
    }
    ```
-3. **Register the hook** if it is not registered yet: `just outbound-guard <absolute path of the host config>` prints the block for `~/.claude/settings.json`.
+3. **Make sure the hook is registered** ([step zero](#step-zero-register-the-guard)). If it is registered only now, restart the seat's session. The config edit itself needs no restart: the hook reads the config on every call.
 4. **Check the project's own `.claude/settings.json`** does not deny the send tool. A deny there wins over anything the hook allows.
 5. **Test both ways.** Send one text to a listed number and confirm it arrived. Then try one to an unlisted number (`+15550100199`, say) and confirm the hook denied it.
 
