@@ -297,7 +297,8 @@ class Refusals(NotifyCase):
         self.assertEqual(self.call_count(), 0)
 
     def test_control_chars_in_subject_refused(self):
-        for subj in ("[Acme] Hi\r\nBcc: x@evil.example", "[Acme] a\tb", "[Acme] a\x7fb", "[Acme] a\nb"):
+        for subj in ("[Acme] Hi\r\nBcc: x@evil.example", "[Acme] a\tb", "[Acme] a\x7fb", "[Acme] a\nb",
+                     "[Acme] a\x85b", "[Acme] a\u2028b", "[Acme] a\u2029b"):
             with self.subTest(subj=subj):
                 rc, o = self.run_notify(self.spec(subject=subj))
                 self.assertEqual(rc, 2, o)
@@ -463,6 +464,28 @@ class Audiences(NotifyCase):
 
     def test_leak_in_href_refused(self):
         sec = [{"heading": "H", "table": {"columns": ["a"], "rows": [[{"text": "go", "href": "https://10.0.0.5/admin"}]]}}]
+        rc, o = self.run_notify(self.client_spec(sections=sec))
+        self.assertEqual(rc, 2, o)
+        self.assertEqual(self.call_count(), 0)
+
+    def test_leak_word_in_column_heading_refused(self):
+        self.cfg["leak_words"] = ["Zephyr"]
+        self.save_cfg()
+        sec = [{"heading": "H", "table": {"columns": ["Zephyr", "Status"], "rows": [["a", "b"]]}}]
+        rc, o = self.run_notify(self.client_spec(sections=sec))
+        self.assertEqual(rc, 2, o)
+        self.assertEqual(self.call_count(), 0)
+
+    def test_leak_word_in_client_brand_refused(self):
+        self.cfg["leak_words"] = ["Zephyr"]
+        self.cfg["client_brand"] = "Acme Zephyr"
+        self.save_cfg()
+        rc, o = self.run_notify(self.client_spec())
+        self.assertEqual(rc, 2, o)
+        self.assertEqual(self.call_count(), 0)
+
+    def test_leak_through_charref_looking_column_refused(self):
+        sec = [{"heading": "H", "table": {"columns": ["&#10.0.0.5"], "rows": [["a"]]}}]
         rc, o = self.run_notify(self.client_spec(sections=sec))
         self.assertEqual(rc, 2, o)
         self.assertEqual(self.call_count(), 0)

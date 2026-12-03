@@ -7,7 +7,7 @@ Exit 0 sent, previewed or already sent; 2 refused; 3 send failed or not verified
 status lines; the body is never printed. Stdlib only.
 """
 import argparse
-import html as htmllib
+import unicodedata
 from html.parser import HTMLParser
 import json
 import os
@@ -48,7 +48,7 @@ def validate_spec(spec):
     for k in ("client_id", "subject", "kind"):
         if not isinstance(spec.get(k), str) or not spec[k].strip():
             _refuse("spec %s must be a non-empty string" % k)
-    if any(ord(c) < 32 or ord(c) == 127 for c in spec["subject"]):
+    if any(ord(c) == 127 or unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in spec["subject"]):
         _refuse("spec subject must not contain control characters")
     if not _CLIENT_ID.match(spec["client_id"]):
         _refuse("spec client_id must be 1-200 characters of [A-Za-z0-9._:-]")
@@ -172,7 +172,11 @@ class _Visible(HTMLParser):
     def handle_data(self, data):
         self.text.append(data)
 
+    def handle_endtag(self, tag):
+        self.text.append("\n")
+
     def handle_starttag(self, tag, attrs):
+        self.text.append("\n")
         for k, v in attrs:
             if k in ("href", "src", "action") and v:
                 self.hrefs.append(v)
@@ -184,7 +188,7 @@ def leak_text(subject, text_body, html_body):
     p = _Visible()
     p.feed(html_body)
     p.close()
-    return "\n".join([subject, text_body, htmllib.unescape("".join(p.text))] + p.hrefs)
+    return "\n".join([subject, text_body, "\n".join(p.text)] + p.hrefs)
 
 
 def _lc(v):
