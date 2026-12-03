@@ -30,7 +30,7 @@ KEY = "KB4-SECRET-KEY-0123456789abcdef"
 PAT = {"id": 1, "first_name": "Pat", "last_name": "Lee", "email": "pat.lee@acme.example"}
 SAM = {"id": 2, "first_name": "Sam", "last_name": "Ortiz", "email": "sam.ortiz@acme.example"}
 ACCOUNT = {"name": "Acme Example", "subscription_level": "ExamplePlan",
-           "number_of_seats": 25, "current_risk_score": 21.5}
+           "number_of_seats": 40, "current_risk_score": 21.5}
 
 
 class FakeResp:
@@ -156,7 +156,7 @@ class Requests(Base):
         code, out, err, _ = self.run_cli("probe", responses=[FakeResp(ACCOUNT)])
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(),
-                         "ok: account=Acme Example plan=ExamplePlan seats=25 risk_score=21.5")
+                         "ok: account=Acme Example plan=ExamplePlan seats=40 risk_score=21.5")
 
     def test_429_retries_then_succeeds(self):
         code, out, _, uo = self.run_cli("probe", responses=[http_error(429), http_error(429),
