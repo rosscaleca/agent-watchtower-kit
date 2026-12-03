@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""``notices/mask.py``: the privacy helpers a seat runs before it uploads a dashboard snapshot.
+
+These pin what is masked (emails, IPs, long digit runs), what is left alone (timestamps,
+short numbers), and that ``check_snapshot`` names the path of a leak, never the value.
+"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from notices import mask  # noqa: E402
+
+
+class MaskTests(unittest.TestCase):
+    def test_email(self):
+        self.assertEqual(mask.mask_email("contact pat.lee@acme.example now"), "contact p***@acme.example now")
+
+    def test_ipv4(self):
+        self.assertEqual(mask.mask_ip("from 203.0.113.45"), "from 203.0.x.x")
+
+    def test_ipv6(self):
+        self.assertEqual(mask.mask_ip("from 2001:db8:85a3::8a2e:370:7334"), "from 2001:db8:x::")
+
+    def test_numbers(self):
+        self.assertEqual(mask.mask_numbers("account 1234567 ok 1234"), "account [number] ok 1234")
+
+    def test_mask_text_order(self):  # emails and IPs before numbers
+        self.assertEqual(mask.mask_text("a 198.51.100.7 b j@acme.example c 99999"),
+                         "a 198.51.x.x b j***@acme.example c [number]")
+
+    def test_timestamps_untouched(self):
+        s = "2026-12-03T16:05:29Z at 16:05 on 11-23"
+        self.assertEqual(mask.mask_text(s), s)
+
+    def test_cut_device_name(self):
+        self.assertEqual(mask.cut_device_name("ACME-LT-07 - Pat's laptop"), "ACME-LT-07")
+        self.assertEqual(mask.cut_device_name("ACME-LT-07"), "ACME-LT-07")
+
+    def test_snapshot_meta(self):
+        self.assertEqual(mask.snapshot_meta("2026-12-03T16:00:00Z", ["runs"]),
+                         {"schema": 1, "generated_at": "2026-12-03T16:00:00Z", "sources": ["runs"]})
+
+    def test_check_snapshot_finds_raw_ip_and_email_in_nested_strings(self):
+        probs = mask.check_snapshot({"rows": [{"note": "seen 203.0.113.9"}, {"who": "pat@acme.example"}]})
+        self.assertEqual(len(probs), 2)
+        self.assertTrue(any("203.0.113.9" not in p and "rows[0].note" in p for p in probs))  # path named, value not echoed
+        self.assertFalse(any("pat@acme.example" in p for p in probs))
+
+    def test_check_snapshot_size(self):
+        self.assertTrue(mask.check_snapshot({"x": "a" * 300000}, max_bytes=256000))
+
+    def test_check_snapshot_clean(self):
+        self.assertEqual(mask.check_snapshot({"rows": [{"ip": "203.0.x.x"}]}), [])
+
+    def test_find_ips(self):
+        self.assertEqual(mask.find_ips("a 203.0.113.9 b 2001:db8::1 c 16:05:29 d 999.1.1.1"),
+                         ["203.0.113.9", "2001:db8::1"])
+
+    def test_find_emails(self):
+        self.assertEqual(mask.find_emails("x pat@acme.example, j***@acme.example y a.b@example.net"),
+                         ["pat@acme.example", "a.b@example.net"])
+
+
+if __name__ == "__main__":
+    unittest.main()
