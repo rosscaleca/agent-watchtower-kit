@@ -3,7 +3,9 @@
 A Watchtower session watches two kinds of systems:
 
 - **Event sources that Watchtower polls itself:** GitHub, Bitbucket, Jira and the agent's own
-  mail inbox. A daemon polls every 60–90 seconds and wakes the session with one line per event.
+  mail inbox, polled every 60–90 seconds. Public vulnerability advisories (hourly) and provider
+  status pages (every 5 minutes) are polled too. Each daemon wakes the session with one line per
+  event.
 - **Systems the session reads on a schedule:** Microsoft 365, Datadog (and AWS through it), and
   ESET PROTECT. The `schedule` source wakes the session every hour. The session runs its check,
   judges what it finds, and reports: an alert for anything serious, a daily digest for the
@@ -23,6 +25,8 @@ change.
 | **Bitbucket** | PRs and comments | `bitbucket` daemon | Every 90 s | `bkt` configured for the repos | [reference](../reference.md#design-notes-source-by-source) |
 | **Jira** | Ticket changes and comments; stalled tickets | `jira` and `stalled` daemons | Every 60 s | The agent's own Atlassian account and API token, Member on its projects | [atlassian-service-account.md](../atlassian-service-account.md) |
 | **Agent inbox** | Mail to the agent's own address | `inbox` daemon | Every 60 s | An inbox-scoped key (read the inbox, read threads, send) | [agent-email.md](../agent-email.md) |
+| **Vulnerability advisories** (CISA KEV, GitHub Advisory Database, NVD, FIRST EPSS) | New or newly exploited vulnerabilities in the client's declared stack | `advisories` daemon | Hourly | None for the public feeds; the `gh` login for GitHub advisories; an optional NVD key | [advisories.md](advisories.md) |
+| **Provider status pages** (Cloudflare, GitHub, Atlassian, AWS, Azure, Google, Slack, Zoom, Stripe and more) | Incidents in the parts of each provider the client names | `status` daemon | Every 5 min | None (public pages) | [status.md](status.md) |
 | **Clock** | Named wakes: hourly checks, digests | `schedule` daemon | Every 30 s; each entry fires at most once a day, with catch-up after downtime | None | [reference](../reference.md) |
 | **Watchtower itself** | Sources that went quiet | `watchdog` daemon | Continuous | None | [reference](../reference.md) |
 
