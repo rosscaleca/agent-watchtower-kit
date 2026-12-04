@@ -158,17 +158,19 @@ class PhoneTests(unittest.TestCase):
                 self.assertEqual(mask.check_snapshot({"n": "call " + raw}), ["n: raw phone"])
                 self.assertEqual(mask.check_snapshot({"n": mask.mask_text("call " + raw)}), [])
 
-    # Controller ruling on F1: only a leading "+" or a separator makes a run a phone number, and
-    # masking never shows a digit that the long-number masker hid before phones were masked.
-    def test_unbroken_runs_stay_fully_masked_and_are_not_phones(self):
+    # Masking is narrow: only a leading "+" or a separator makes a run a phone number, and masking
+    # never shows a digit that the long-number masker hid. Detection is broad: any run of 10 to 15
+    # digits is refused, formatted or unbroken, so a snapshot that was never masked cannot pass.
+    def test_unbroken_runs_are_masked_whole_and_detected_as_long_numbers(self):
         from notices import guard
         for raw in ("555010012345", "5550100123", "555010012345678"):
             with self.subTest(raw=raw):
                 self.assertEqual(mask.mask_text("acct %s ok" % raw), "acct [number] ok")
-                self.assertNotIn("phone number", mask.leak_kinds("acct %s ok" % raw))
+                self.assertEqual(mask.leak_kinds("acct %s ok" % raw), ["long number"])
                 self.assertIn("long number", guard.leak_findings("acct %s ok" % raw, {}))
                 self.assertNotIn("phone number", guard.leak_findings("acct %s ok" % raw, {}))
-                self.assertEqual(mask.check_snapshot({"a": "acct %s ok" % raw}), [])
+                self.assertEqual(mask.check_snapshot({"a": "acct %s ok" % raw}), ["a: raw number"])
+                self.assertEqual(mask.check_snapshot({"a": mask.mask_text("acct %s ok" % raw)}), [])
 
     def test_compact_and_partly_grouped_numbers_keep_no_digit_they_hid_before(self):
         for raw, want in (("+15550100123", "+[number]"), ("(555) 0100123", "(555) [number]"),

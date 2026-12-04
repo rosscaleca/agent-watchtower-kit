@@ -186,12 +186,17 @@ def snapshot_meta(generated_at: str, sources: list) -> dict:
 def _leaks(text: str) -> list:
     """Kinds of leak in ``text``. For IPs and emails, deliberately broader than the maskers, with
     its own heuristics, so they share no blind spot: any IPv4 shape, any IPv6 shape (valid or not),
-    any unmasked email shape. Phone numbers use the masker's own pattern."""
+    any unmasked email shape. Digit runs use the phone masker's pattern, but count whenever they
+    hold 10 to 15 digits: formatted ("raw phone") or unbroken ("raw number"), so a snapshot that was
+    never masked is refused, while mask_text leaves "…0123" or "[number]" in their place."""
     kinds = []
     if _IPV4_BROAD.search(text) or _V6_LEAK.search(text) or _ipv6_spans(text):
         kinds.append("raw IP")
-    if any(_is_phone(m) for m in _PHONE.finditer(text)):
-        kinds.append("raw phone")
+    for m in _PHONE.finditer(text):
+        if _PHONE_DIGITS[0] <= sum(c.isdigit() for c in m.group()) <= _PHONE_DIGITS[1]:
+            kind = "raw phone" if _is_phone(m) else "raw number"
+            if kind not in kinds:
+                kinds.append(kind)
     for part in _SPLIT.split(text):
         segs = part.split("@")
         for k in range(1, len(segs)):
@@ -208,7 +213,8 @@ def leak_kinds(text: str) -> list:
     """Distinct kinds of leak the broad detector finds in ``text`` ("IP address", "phone number",
     "email address"), never the matched values. Fail-closed: any IP or email shape counts, valid or
     not."""
-    names = {"raw IP": "IP address", "raw phone": "phone number", "raw email": "email address"}
+    names = {"raw IP": "IP address", "raw phone": "phone number",
+             "raw number": "long number", "raw email": "email address"}
     return [names[k] for k in _leaks(text)]
 
 
