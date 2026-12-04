@@ -213,6 +213,7 @@ class PhoneTests(unittest.TestCase):
             "acct 555010012345", "+15550100123", "(555) 0100123", "+1 555 0100123", "id 12345 and 555 010 0123",
             "555-010-0123, 555-010-0124 and +44 20 7946 0958", "pat@acme.example 203.0.113.9 5550100123",
             '0_0"b0499:785b()-x"5"@_6-/64.0@x97._"2@', "card 4111 1111 1111 1111 and 4111 1111 11111",
+            '801(9 "4341066"@6.697(7', "555-010-0123 10:00", "75-174-8709 8  2578708-4-874-4651-462 4 3-6-61-0",
             "16:05 0 5136420-143039 134 and 121-6997-0461-918--62"]
         for s in corpus:
             with self.subTest(s=s):
@@ -229,8 +230,6 @@ class PhoneTests(unittest.TestCase):
         "v1.2 555-010-0123": "v1.2 \u20260123",
         "2026-12-04T10:00:00Z +1 (555) 010-0124 replied": "2026-12-04T10:00:00Z \u20260124 replied",
         "16:05:29 (555) 010-0123": "16:05:29 \u20260123",
-        "555-010-0123 555-010-0124": "\u20260123 \u20260124",
-        "555 010 0123 555 010 0124": "\u20260123 \u20260124",
     }
 
     def test_a_number_in_front_does_not_hide_a_phone_number(self):
@@ -243,10 +242,12 @@ class PhoneTests(unittest.TestCase):
                 self.assertIn("phone number", guard.leak_findings(s, {}))
                 self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
 
-    # A card-like number (13 to 19 digits in groups of 3 to 6, one space or hyphen between) is
-    # detected; longer than a phone number, it is masked whole and keeps no digit.
+    # A grouped run of 13 or more digits with no leading "+" is card-like: masked whole, keeping
+    # no digit, and detected. Two phone numbers with only a space between them are such a run.
     CARDS = ("4111 1111 1111 1111", "4111-1111-1111-1111", "0000 0000 0000 0000",
-             "4111 1111 1111 1111 111")
+             "4111 1111 1111 111", "4111 1111 111 111", "0000 000000 00000", "4111 1111 11111",
+             "4111 1111 1111 1111 111", "4111  1111  1111  1111", "(555) 010-0123 4567",
+             "555-010-0123 555-010-0124", "555 010 0123 555 010 0124")
 
     def test_card_like_numbers_are_masked_whole_and_detected(self):
         from notices import guard
@@ -258,16 +259,36 @@ class PhoneTests(unittest.TestCase):
                 self.assertIn("a: raw card", mask.check_snapshot({"a": s}))
                 self.assertIn("card number", guard.leak_findings(s, {}))
                 self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
-        # 13 to 15 digits in card-like groups are detected too; masked, no digit of them shows.
-        for raw in ("4111 1111 11111", "0000 000000 00000"):
-            with self.subTest(raw=raw):
-                self.assertIn("card number", mask.leak_kinds("card %s ok" % raw))
-                self.assertFalse([c for c in mask.mask_text("card %s ok" % raw) if c.isdigit()])
-        # Not card-like: groups of 1 or 2 digits (dates), two separators, too few or too many digits.
-        for s in ("2026-12-01 2026-12-07", "2026-12-01 - 2026-12-07", "4111  1111  1111  1111",
-                  "555-0100 1234", "years 2024 2025 2026"):
+        # A date, a time or a short number next to a card does not shield any of its digits.
+        for s, want in (("at 16:05 4111 1111 1111 1111", "at 16:05 [number]"),
+                        ("2026-12-04 4111-1111-1111-1111 paid", "2026-12-04 [number] paid")):
+            with self.subTest(s=s):
+                self.assertEqual(mask.mask_text(s), want)
+        # Not card-like: groups of 1 or 2 digits (dates), or fewer than 13 digits.
+        for s in ("2026-12-01 2026-12-07", "2026-12-01 - 2026-12-07", "555-0100 1234",
+                  "years 2024 2025 2026"):
             with self.subTest(s=s):
                 self.assertNotIn("card number", mask.leak_kinds(s))
+
+    def test_a_long_number_with_a_plus_is_a_phone_number(self):
+        # Up to 15 digits with a leading "+" is a phone number, not card-like: it keeps its last four.
+        s = "call +1 555 0100 123 45 now"
+        self.assertEqual(mask.mask_text(s), "call \u20262345 now")
+        self.assertEqual(mask.leak_kinds(s), ["phone number"])
+        self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
+
+    # Only the masker's own tokens are skipped as already masked: "…" and exactly four digits that
+    # run on to nothing, and one letter of a masked address. Text that only looks like them counts.
+    def test_text_that_mimics_masked_output_is_still_detected(self):
+        for s, kind in (("\u20261234 5678 9012", "phone number"), ("\u20261234-5678-9012-3456", "card number"),
+                        ("\u20261234 5678 9012 3456", "card number"),
+                        ("555 010 012 3***@acme.example", "phone number")):
+            with self.subTest(s=s):
+                self.assertIn(kind, mask.leak_kinds(s))
+                self.assertTrue(mask.check_snapshot({"a": s}))
+        for raw in ("+1 555-010-0123", "pat@acme.example", "call 555-010-0123, mail 5pat@acme.example"):
+            with self.subTest(raw=raw):
+                self.assertEqual(mask.check_snapshot({"a": mask.mask_text(raw)}), [])
 
     NOT_PHONES = (
         "9dfec736a1b2c3d4e5f60718293a4b5c6d7e8f90", "commit 1234567890abcdef", "abcdef1234567890",
