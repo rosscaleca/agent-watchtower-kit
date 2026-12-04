@@ -237,8 +237,9 @@ def leak_settings_problem(settings) -> Optional[str]:
 def leak_findings(text: str, settings: dict) -> list:
     """Distinct KINDS of leak in ``text`` (never the values). IPs, phone numbers and emails use
     mask.py's fail-closed detector; the rest are default patterns plus the config's
-    ``leak_patterns`` and ``leak_words``. A word matches case-insensitively as a whole word: not
-    glued to a letter, digit or underscore on either side, so ``#acme-ops`` and ``C++`` match too."""
+    ``leak_patterns`` and ``leak_words``. A word matches case-insensitively as a whole word: an
+    edge of it that is a letter, digit or underscore is not glued to another; an edge that is
+    punctuation matches anywhere, so ``#acme-ops`` and ``C++`` match too."""
     text = text if isinstance(text, str) else str(text)
     settings = settings or {}
     found = list(mask.leak_kinds(text))
@@ -255,7 +256,11 @@ def leak_findings(text: str, settings: dict) -> list:
         except re.error:
             found.append("invalid leak pattern in config")
     for w in settings.get("leak_words") or []:
-        if re.search(r"(?<!\w)%s(?!\w)" % re.escape(w), text, re.I):
+        # Whole words: an edge that is a word character must not touch another one. An edge that is
+        # punctuation ("#ops", "C++") needs no boundary, as with \b it never had one.
+        left = r"(?<!\w)" if re.match(r"\w", w[0]) else ""
+        right = r"(?!\w)" if re.match(r"\w", w[-1]) else ""
+        if re.search(left + re.escape(w) + right, text, re.I):
             found.append("word %r" % w)
     return _dedupe(found)
 

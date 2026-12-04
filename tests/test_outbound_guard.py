@@ -250,6 +250,15 @@ class TestGuard(Base):
         self.assertIsNone(self.decide(self.event(to=[{"number": NUM, "name": "Pat"}], text="hi")))
         self.assertIsNone(self.decide(self.event(to={"phone": NUM, "name": "Pat"}, text="hi")))
         self.assertIsNotNone(self.decide(self.event(to=[{"number": NUM, "name": {"cc": "x"}}], text="hi")))
+        # A name is a display name only: nothing in it can read as another address or a header.
+        for name in ("evil@example.net", "Pat <x@example.net>", "Lee, Pat", "a;b", 'Pat "x"', "Pat\r\nBcc: x",
+                     "Pat\x00", "Pat\x7f"):
+            with self.subTest(name=name):
+                reason = self.decide(self.event(to=[{"number": NUM, "name": name}], text="hi"))
+                self.assertIn("name", reason)
+                reason = self.decide(self.event(tool=MAIL_TOOL, to=[{"email": "owner@example.com", "name": name}]))
+                self.assertIn("name", reason)
+        self.assertIsNone(self.decide(self.event(to=[{"number": NUM, "name": "Pat O'Lee-Smith (ops)"}], text="hi")))
         for to in ([{"email": "owner@example.com", "cc": "evil@example.net"}],
                    {"address": "owner@example.com", "bcc": ["evil@example.net"]}):
             with self.subTest(to=to):

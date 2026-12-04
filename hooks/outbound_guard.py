@@ -57,7 +57,8 @@ there is no seat, so a tool with a send rule is denied. Rules:
   positives (``get_sender_profile``); ``allow`` is the escape hatch for a read tool;
 * any ``tool_input`` key outside the rule's ``to_fields``, ``text_fields`` and
   ``allowed_fields`` is denied, so a ``cc`` cannot ride along unchecked. A recipient object may
-  carry ``number``, ``phone``, ``address``, ``email`` and a string ``name``, nothing else;
+  carry ``number``, ``phone``, ``address``, ``email`` and a ``name`` (a plain display name: no
+  ``@ < > , ;``, quote or control characters), nothing else;
 * SMS: ``sms.enabled`` must be true; every recipient must be in ``sms.numbers`` (any common
   spelling); every present text field fits ``max_chars`` (160 characters: code points, not SMS
   segments, so one emoji or curly quote can still split a text); and no more than ``per_hour``
@@ -112,6 +113,8 @@ LOCK_WAIT_SECONDS = 2.0        # bounded wait for the rate lock, well inside the
 LOCK_RETRY_SECONDS = 0.05
 RECIPIENT_KEYS = ("number", "phone", "address", "email")
 RECIPIENT_OBJECT_KEYS = RECIPIENT_KEYS + ("name",)   # all a recipient object may carry
+# A display name holds nothing that could read as an address, a list or a header line.
+_BAD_NAME = re.compile(r'[@<>,;"\x00-\x1f\x7f\x85\u2028\u2029]')
 CHANNELS = ("sms", "email")
 PROJECT_DIR_VAR = "CLAUDE_PROJECT_DIR"   # the session's start root, which a `cd` does not move
 
@@ -196,8 +199,10 @@ def _recipients(tool_input: dict, fields, norm) -> List[str]:
                     if key not in RECIPIENT_OBJECT_KEYS:
                         raise Deny("a recipient object carries a field the guard does not check: %s"
                                    % str(key)[:40])
-                if "name" in item and not isinstance(item["name"], str):
-                    raise Deny("a recipient object's name is not a plain string")
+                if "name" in item and not (isinstance(item["name"], str)
+                                           and not _BAD_NAME.search(item["name"])):
+                    raise Deny("a recipient object's name is not a plain display name (no @ < > , ; "
+                               "quote or control characters)")
                 present = [item[k] for k in RECIPIENT_KEYS if k in item]
                 if not present:
                     raise Deny("a recipient object has no number, phone, address or email")

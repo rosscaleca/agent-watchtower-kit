@@ -160,6 +160,11 @@ class GuardTests(unittest.TestCase):
                            ("acme.internal", "ACME.INTERNAL")):
             with self.subTest(word=word):
                 self.assertIn("word %r" % word, guard.leak_findings(text, {"leak_words": [word]}))
+        # The whole-word test applies only on an edge that is itself a word character, so a word
+        # that starts or ends with punctuation also matches glued to text on that side.
+        for word, text in (("#ops", "555#ops"), ("C++", "C++host"), ("(acme)", "x(acme)y")):
+            with self.subTest(word=word, text=text):
+                self.assertIn("word %r" % word, guard.leak_findings(text, {"leak_words": [word]}))
         # Still whole words only: no match glued to a letter, digit or underscore.
         for word, text in (("acme.internal", "xacme.internal"), ("acme.internal", "acme.internals"),
                            ("#acme-ops", "#acme-ops_2"), ("seat", "seated")):
