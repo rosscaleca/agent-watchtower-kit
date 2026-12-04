@@ -196,8 +196,8 @@ class PhoneTests(unittest.TestCase):
                 self.assertEqual(mask.check_snapshot({"a": mask.mask_text("acct %s ok" % raw)}), [])
 
     def test_compact_and_partly_grouped_numbers_keep_no_digit_they_hid_before(self):
-        for raw, want in (("+15550100123", "+[number]"), ("(555) 0100123", "(555) [number]"),
-                          ("+1 555 0100123", "+1 555 [number]")):
+        for raw, want in (("+15550100123", "[number]"), ("(555) 0100123", "[number]"),
+                          ("+1 555 0100123", "[number]"), ("555 0100123 4", "[number] 4")):
             with self.subTest(raw=raw):
                 self.assertEqual(mask.mask_text("call %s now" % raw), "call %s now" % want)
         self.assertEqual(mask.leak_kinds("call +15550100123"), ["phone number"])
@@ -212,6 +212,55 @@ class PhoneTests(unittest.TestCase):
                 before = mask.mask_numbers(mask.mask_ip(mask.mask_email(s)))
                 shown = Counter(c for c in mask.mask_text(s) if c.isdigit())
                 self.assertFalse(shown - Counter(c for c in before if c.isdigit()), mask.mask_text(s))
+
+    # A shorter number in front of a phone number, with a space between (a date, a time, a
+    # version), does not hide it: the shape of an SMS log line.
+    AFTER_ANOTHER_NUMBER = {
+        "at 16:05 555-010-0123 texted STOP": "at 16:05 \u20260123 texted STOP",
+        "2026-12-04 555-010-0123 called": "2026-12-04 \u20260123 called",
+        "2026-12-04 10:00 555-010-0123": "2026-12-04 10:00 \u20260123",
+        "v1.2 555-010-0123": "v1.2 \u20260123",
+        "2026-12-04T10:00:00Z +1 (555) 010-0124 replied": "2026-12-04T10:00:00Z \u20260124 replied",
+        "16:05:29 (555) 010-0123": "16:05:29 \u20260123",
+        "555-010-0123 555-010-0124": "\u20260123 \u20260124",
+        "555 010 0123 555 010 0124": "\u20260123 \u20260124",
+    }
+
+    def test_a_number_in_front_does_not_hide_a_phone_number(self):
+        from notices import guard
+        for s, want in self.AFTER_ANOTHER_NUMBER.items():
+            with self.subTest(s=s):
+                self.assertEqual(mask.mask_text(s), want)
+                self.assertIn("phone number", mask.leak_kinds(s))
+                self.assertIn("a: raw phone", mask.check_snapshot({"a": s}))
+                self.assertIn("phone number", guard.leak_findings(s, {}))
+                self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
+
+    # A card-like number (13 to 19 digits in groups of 3 to 6, one space or hyphen between) is
+    # detected; longer than a phone number, it is masked whole and keeps no digit.
+    CARDS = ("4111 1111 1111 1111", "4111-1111-1111-1111", "0000 0000 0000 0000",
+             "4111 1111 1111 1111 111")
+
+    def test_card_like_numbers_are_masked_whole_and_detected(self):
+        from notices import guard
+        for raw in self.CARDS:
+            with self.subTest(raw=raw):
+                s = "card %s ok" % raw
+                self.assertEqual(mask.mask_text(s), "card [number] ok")
+                self.assertIn("card number", mask.leak_kinds(s))
+                self.assertIn("a: raw card", mask.check_snapshot({"a": s}))
+                self.assertIn("card number", guard.leak_findings(s, {}))
+                self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
+        # 13 to 15 digits in card-like groups are detected too; masked, no digit of them shows.
+        for raw in ("4111 1111 11111", "0000 000000 00000"):
+            with self.subTest(raw=raw):
+                self.assertIn("card number", mask.leak_kinds("card %s ok" % raw))
+                self.assertFalse([c for c in mask.mask_text("card %s ok" % raw) if c.isdigit()])
+        # Not card-like: groups of 1 or 2 digits (dates), two separators, too few or too many digits.
+        for s in ("2026-12-01 2026-12-07", "2026-12-01 - 2026-12-07", "4111  1111  1111  1111",
+                  "555-0100 1234", "years 2024 2025 2026"):
+            with self.subTest(s=s):
+                self.assertNotIn("card number", mask.leak_kinds(s))
 
     NOT_PHONES = (
         "9dfec736a1b2c3d4e5f60718293a4b5c6d7e8f90", "commit 1234567890abcdef", "abcdef1234567890",

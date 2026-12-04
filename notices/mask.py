@@ -11,7 +11,7 @@ _NOT_ADDR = r'\s@"<>(),;:'
 _EMAIL = re.compile(
     r'(?<![^%s])[^%s]+@(?:[^%s.]+\.)+[^%s.]+' % ((_NOT_ADDR,) * 4))
 # A quoted local part ("pat lee"@acme.example) is legal, if rare; the class above stops at '"'.
-_QUOTED_EMAIL = re.compile(r'"([^"\r\n]{1,64})"@((?:[^%s.]+\.)+[^%s.]+)' % ((_NOT_ADDR,) * 2))
+_QUOTED_EMAIL = re.compile(r'(?<![^%s])"([^"\r\n]{1,64})"@((?:[^%s.]+\.)+[^%s.]+)' % ((_NOT_ADDR,) * 3))
 # The user name and password in a URL (https://user:pw@host/); masked whole, never one part of it.
 _URL_USERINFO = re.compile(r"(?<=://)[^/?#\s@]+@")
 _URL_USERINFO_LEAK = re.compile(r"://(?!\[credentials\]@)[^/?#\s@]+@")
@@ -24,23 +24,21 @@ _V6_LEAK = re.compile(
     r"[0-9A-Fa-f]::|::[0-9A-Fa-f]|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}")
 _SPLIT = re.compile(r'[\s,;:<>()"\[\]]+')
 _NUMBER = re.compile(r"\d+")
-# A phone number: 10 to 15 digits, an optional leading "+" (or "(" before the first digit), and
-# between digits only spaces, hyphens and parentheses, at most three in a row; and it has the "+" or
-# at least one of those separators, so an unbroken run of digits (an account or card number, say)
-# is not a phone number: it stays with mask_numbers and the guard's long-number check. Dots never
-# separate, so a version string, an IP or a dotted date is not one. The match is always a whole run
-# of digits and separators: it never starts or ends inside a longer run, and never touches a letter,
-# an underscore, a dotted number or a time ("10:00"), so "2026-12-04 10:00" is a date and a time.
-_SEP = r"[ ()\-]"
-_PHONE = re.compile(
-    r"(?:(?<![\w+])\+"                                   # a "+" starts a number of its own, or
-    r"|(?<![\w+])(?<!\d[.:])"                            # a digit (or "(") that starts a run:
-    r"(?<!\d" + _SEP + r")(?<!\d" + _SEP + r"{2})(?<!\d" + _SEP + r"{3})"
-    r"\(?(?=\d))"
-    r"\d(?:" + _SEP + r"{0,3}\d)*"                       # digits, separators between them
-    r"(?!\w|[.:]\d|" + _SEP + r"{1,3}\d)")               # and the run ends here
+# Grouped numbers. A digit group is a run of digits; two groups belong to one CHAIN when only one
+# to three spaces, hyphens or parentheses sit between them (never a dot, a colon or a letter), and a
+# chain splits into SEGMENTS at each gap that holds a space.
+#   * A phone number is a window of whole segments holding 10 to 15 digits, so a date, a time or a
+#     version in front of it ("2026-12-04 555-010-0123") never hides it. A window never starts
+#     glued to a letter, an underscore, a "+", a dotted number or a time ("1.2", "16:05"), and never
+#     ends glued to one, so SHAs, IPs, dates, times and build strings are not phones. It is a
+#     formatted phone with a leading "+" or more than one group; one bare group is a long number.
+#   * A card-like number is 3 to 5 groups of 3 to 6 digits, one space or one hyphen between each,
+#     13 to 19 digits in all ("4111 1111 1111 1111").
+_GROUP = re.compile(r"\d+")
+_WORD = re.compile(r"\w")
+_GAP_CHARS = frozenset(" ()-")
 _PHONE_DIGITS = (10, 15)
-_PHONE_GAP = re.compile(r"\d" + _SEP + r"+\d")
+_CARD_DIGITS = (13, 19)
 
 
 def _valid(candidate: str):
@@ -158,34 +156,151 @@ def mask_numbers(s: str, min_digits: int = 5) -> str:
     return _NUMBER.sub(lambda m: "[number]" if len(m.group()) >= min_digits else m.group(), s)
 
 
-def _is_phone(m) -> bool:
-    """10 to 15 digits, and a leading ``+`` or a separator between two digits."""
-    g, (lo, hi) = m.group(), _PHONE_DIGITS
-    return lo <= sum(c.isdigit() for c in g) <= hi and (g.startswith("+") or bool(_PHONE_GAP.search(g)))
+def _chains(s: str) -> list:
+    """The digit groups of ``s`` (match objects), as chains. The tail of a masked phone number
+    (``…0123``) and the first letter of a masked email (``5***@``) are no group: they never join a
+    chain, so masked text never reads as a new number."""
+    chains, cur = [], []
+    for m in _GROUP.finditer(s):
+        if ((m.start() and s[m.start() - 1] == "\u2026" and len(m.group()) <= 4)
+                or (len(m.group()) == 1 and s.startswith("***@", m.end()))):   # a masked email
+            if cur:
+                chains.append(cur)
+            cur = []
+            continue
+        if cur:
+            gap = s[cur[-1].end():m.start()]
+            if len(gap) <= 3 and all(c in _GAP_CHARS for c in gap):
+                cur.append(m)
+                continue
+            chains.append(cur)
+        cur = [m]
+    if cur:
+        chains.append(cur)
+    return chains
+
+
+def _free_before(s: str, i: int) -> bool:
+    """Nothing glues position ``i`` to what comes before it."""
+    if i == 0:
+        return True
+    c = s[i - 1]
+    return not (_WORD.match(c) or c == "+" or (c in ".:" and i > 1 and s[i - 2].isdigit()))
+
+
+def _free_after(s: str, j: int) -> bool:
+    """Nothing glues position ``j`` to what comes after it."""
+    if j >= len(s):
+        return True
+    c = s[j]
+    return not (_WORD.match(c) or (c in ".:" and j + 1 < len(s) and s[j + 1].isdigit()))
+
+
+def _card_spans(s: str) -> list:
+    """``(start, end, digits)`` of each card-like number."""
+    out = []
+    for chain in _chains(s):
+        runs, run = [], []
+        for m in chain:
+            if 3 <= len(m.group()) <= 6:
+                if run and s[run[-1].end():m.start()] not in (" ", "-"):
+                    runs.append(run)
+                    run = []
+                run.append(m)
+            elif run:
+                runs.append(run)
+                run = []
+        if run:
+            runs.append(run)
+        for run in runs:
+            n = sum(len(m.group()) for m in run)
+            if (3 <= len(run) <= 5 and _CARD_DIGITS[0] <= n <= _CARD_DIGITS[1]
+                    and _free_before(s, run[0].start()) and _free_after(s, run[-1].end())):
+                out.append((run[0].start(), run[-1].end(), n))
+    return out
+
+
+def _phone_windows(s: str) -> list:
+    """``(start, end, formatted, widest group)`` of each phone-shaped window, left to right; at
+    each segment the shortest window of 10 to 15 digits that may end there is taken."""
+    out = []
+    for chain in _chains(s):
+        segs = [[chain[0]]]
+        for prev, m in zip(chain, chain[1:]):
+            if " " in s[prev.end():m.start()]:
+                segs.append([m])
+            else:
+                segs[-1].append(m)
+        sizes = [sum(len(m.group()) for m in seg) for seg in segs]
+        i = 0
+        while i < len(segs):
+            first = segs[i][0].start()
+            before = s[first - 1] if first else ""
+            if i > 0:                      # after a space inside the chain: always a fresh start
+                start, ok = first - (before == "("), True
+            elif before == "+":
+                start, ok = first - 1, _free_before(s, first - 1)
+            elif before == "(":
+                start, ok = (first - 1 if _free_before(s, first - 1) else first), True
+            else:
+                start, ok = first, _free_before(s, first)
+            taken, n = None, 0
+            for j in range(i, len(segs)) if ok else ():
+                n += sizes[j]
+                if n > _PHONE_DIGITS[1]:
+                    break
+                end = segs[j][-1].end()
+                if n >= _PHONE_DIGITS[0] and (j < len(segs) - 1 or _free_after(s, end)):
+                    groups = [m for seg in segs[i:j + 1] for m in seg]
+                    out.append((start, end, len(groups) > 1 or s[start] == "+",
+                                max(len(m.group()) for m in groups)))
+                    taken = j
+                    break
+            i = taken + 1 if taken is not None else i + 1
+    return out
+
+
+def _replace(s: str, spans: list) -> str:
+    """``s`` with each ``(start, end, text)`` span (sorted, not overlapping) replaced."""
+    out, pos = [], 0
+    for a, b, text in spans:
+        out.append(s[pos:a])
+        out.append(text)
+        pos = b
+    out.append(s[pos:])
+    return "".join(out)
 
 
 def mask_phones(s: str) -> str:
     """``+1 (555) 010-0123`` -> ``…0123``: a phone number keeps its last four digits, as the
-    outbound guard shows one. A run of more than 15 digits is not a phone number (two numbers
-    separated by a space alone read as one such run), and neither is an unbroken run with no
-    ``+``; ``mask_numbers`` is what is left for those."""
-    def one(m):
-        if not _is_phone(m):
-            return m.group()
+    outbound guard shows one, when every group in it has four digits or fewer; with a longer group
+    it becomes ``[number]``, so no digit shows that ``mask_numbers`` would hide. A card-like number
+    longer than a phone number becomes ``[number]``. One bare group of digits is left for
+    ``mask_numbers``."""
+    s = _replace(s, [(a, b, "[number]") for a, b, n in _card_spans(s) if n > _PHONE_DIGITS[1]])
+    spans = []
+    for a, b, formatted, widest in _phone_windows(s):
+        if not formatted:
+            continue
+        text = s[a:b]
         # A "(" with no ")" in the number belongs to the text around it: "(555-010-0123)".
-        keep = "(" if m.group().startswith("(") and ")" not in m.group() else ""
-        return keep + "…" + "".join(c for c in m.group() if c.isdigit())[-4:]
-    return _PHONE.sub(one, s)
+        keep = "(" if text.startswith("(") and ")" not in text else ""
+        digits = "".join(c for c in text if c.isdigit())
+        spans.append((a, b, keep + ("\u2026" + digits[-4:] if widest <= 4 else "[number]")))
+    # A shorter card-like number that no phone window covers is masked whole too.
+    spans += [(a, b, "[number]") for a, b, _ in _card_spans(s)
+              if not any(x < b and a < y for x, y, _ in spans)]
+    return _replace(s, sorted(spans))
 
 
 def mask_text(s: str) -> str:
-    """Emails, then IPs, then credentials in URLs, then long numbers, then phone numbers. Emails
-    and IPs hold digits, so they go first; credentials after IPs, so that a masked IP never reads
-    as the start of a URL. Long numbers go before phone numbers so that a run of five or more
-    digits is masked whole, as it always was (``+15550100123`` -> ``+[number]``); phone masking
-    then covers only what that leaves showing, a number written in short groups
-    (``555-010-0123`` -> ``…0123``)."""
-    return mask_phones(mask_numbers(mask_url_credentials(mask_ip(mask_email(s)))))
+    """Emails, then IPs, then credentials in URLs, then phone and card-like numbers, then long
+    numbers. Emails and IPs hold digits, so they go first; credentials after IPs, so that a masked
+    IP never reads as the start of a URL. A phone number keeps at most its last four digits, and
+    only from groups ``mask_numbers`` would leave showing anyway; every other run of five or more
+    digits becomes ``[number]``. Phone numbers are masked again after long numbers, since masking a
+    long number can unglue a short group next to it (``250:243745`` -> ``250:[number]``)."""
+    return mask_phones(mask_numbers(mask_phones(mask_url_credentials(mask_ip(mask_email(s))))))
 
 
 def cut_device_name(s: str) -> str:
@@ -200,17 +315,21 @@ def snapshot_meta(generated_at: str, sources: list) -> dict:
 def _leaks(text: str) -> list:
     """Kinds of leak in ``text``. For IPs and emails, deliberately broader than the maskers, with
     its own heuristics, so they share no blind spot: any IPv4 shape, any IPv6 shape (valid or not),
-    any unmasked email shape. Digit runs use the phone masker's pattern, but count whenever they
-    hold 10 to 15 digits: formatted ("raw phone") or unbroken ("raw number"), so a snapshot that was
-    never masked is refused, while mask_text leaves "…0123" or "[number]" in their place."""
+    any unmasked email shape. Digits use the phone masker's windows, but any window of 10 to 15
+    digits counts, formatted ("raw phone") or one bare group ("raw number"), and so does any
+    card-like number of 13 to 19 digits ("raw card"): a snapshot that was never masked is refused,
+    while mask_text leaves "…0123" or "[number]" in their place."""
     kinds = []
     if _IPV4_BROAD.search(text) or _V6_LEAK.search(text) or _ipv6_spans(text):
         kinds.append("raw IP")
-    for m in _PHONE.finditer(text):
-        if _PHONE_DIGITS[0] <= sum(c.isdigit() for c in m.group()) <= _PHONE_DIGITS[1]:
-            kind = "raw phone" if _is_phone(m) else "raw number"
-            if kind not in kinds:
-                kinds.append(kind)
+    cards = _card_spans(text)
+    if cards:
+        kinds.append("raw card")
+    rest = _replace(text, [(a, b, "#") for a, b, n in cards if n > _PHONE_DIGITS[1]])
+    for _, _, formatted, _ in _phone_windows(rest):
+        kind = "raw phone" if formatted else "raw number"
+        if kind not in kinds:
+            kinds.append(kind)
     if _URL_USERINFO_LEAK.search(text):
         kinds.append("raw credentials")
     if _QUOTED_EMAIL.search(text):
@@ -228,10 +347,11 @@ def _leaks(text: str) -> list:
 
 
 def leak_kinds(text: str) -> list:
-    """Distinct kinds of leak the broad detector finds in ``text`` ("IP address", "phone number",
-    "long number", "credentials in a URL", "email address"), never the matched values.
-    Fail-closed: any IP or email shape counts, valid or not, and any run of 10 to 15 digits."""
-    names = {"raw IP": "IP address", "raw phone": "phone number",
+    """Distinct kinds of leak the broad detector finds in ``text`` ("IP address", "card number",
+    "phone number", "long number", "credentials in a URL", "email address"), never the matched
+    values. Fail-closed: any IP or email shape counts, valid or not, and any window of 10 to 15
+    digits."""
+    names = {"raw IP": "IP address", "raw card": "card number", "raw phone": "phone number",
              "raw number": "long number", "raw credentials": "credentials in a URL",
              "raw email": "email address"}
     return [names[k] for k in _leaks(text)]
