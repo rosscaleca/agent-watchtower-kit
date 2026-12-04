@@ -125,6 +125,21 @@ def _within(path, base):
     return False
 
 
+def _same_as_any(path, directory):
+    """Whether ``path`` is the same file as any file directly inside ``directory``."""
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return False
+    for e in entries:
+        try:
+            if e.is_file() and os.path.samefile(path, e.path):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _same_file(a, b):
     """Whether ``a`` and ``b`` name one file: by identity when both exist, else by realpath,
     case-folded on macOS, whose disks are usually case-insensitive."""
@@ -139,13 +154,19 @@ def _same_file(a, b):
 def preview_problem(seat, preview, log_path):
     """Why ``--preview`` may not write to ``preview``, or None. It may write only inside the
     seat's existing ``reports/`` or the system temp directory, judged on the realpath of both the
-    file and its directory; never through a symlink, never inside ``context/``, never on the log.
+    file and its directory; never through a symlink or a hard link, never inside ``context/``,
+    never on the log.
     A preview anywhere else could overwrite a file the guards rely on (``~/.claude/settings.json``,
     the outbound guard's host config) with HTML."""
     where = ("the seat's reports/ directory (it must exist) or the system temp directory (%s)"
              % tempfile.gettempdir())
     if os.path.islink(preview):
         return "the path is a symlink; write the preview to %s" % where
+    if os.path.exists(preview):
+        # A file with a second name (a hard link) may be one the guards rely on, under another
+        # name: never write through one, and never over any file in context/.
+        if os.stat(preview).st_nlink > 1 or _same_as_any(preview, os.path.join(seat, "context")):
+            return "the path is a hard link to another file; write the preview to %s" % where
     try:
         home = _home()
     except KeyError:

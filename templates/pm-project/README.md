@@ -129,9 +129,10 @@ path of the host config>` prints that block for `~/.claude/settings.json`
    one owner notice has passed both ways: a `--preview` into `reports/`
    through `notices/notify.py` (it writes a preview only there or in the
    system temp directory, which on macOS is `$TMPDIR`, not `/tmp`), then a
-   send that printed `sent+verified: id=…` and arrived. Send it to an `owner_other` address to see the always-cc too:
-   a notice to the `always_cc` address itself carries no copy of it. Until
-   both pass, the seat has no verified way to escalate and is **not live**.
+   send that printed `sent+verified: id=…` and arrived. Send it to an
+   `owner_other` address to see the always-cc too: a notice to the
+   `always_cc` address itself carries no copy of it. Until both pass, the
+   seat has no verified way to escalate and is **not live**.
 
 ## Acceptance test (run once per instantiation, before go-live)
 

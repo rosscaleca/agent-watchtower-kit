@@ -506,6 +506,30 @@ class SpecShape(NotifyCase):
         with open(log, "rb") as f:
             self.assertEqual(f.read(), before)
 
+    def test_preview_never_writes_through_a_hard_link(self):
+        os.makedirs(os.path.join(self.seat, "reports"))
+        recipients = os.path.join(self.seat, "context", "recipients.json")
+        with open(recipients, "rb") as f:
+            before = f.read()
+        link = os.path.join(self.seat, "reports", "r.html")
+        os.link(recipients, link)          # same file as context/recipients.json, inside reports/
+        rc, o = self.run_notify(self.spec(), "--preview", link)
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview"), o)
+        self.assertIn("hard link", o)
+        with open(recipients, "rb") as f:
+            self.assertEqual(f.read(), before)
+        # Any file with a second name is refused, wherever the other name is.
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        with open(os.path.join(other, "a.html"), "w") as f:
+            f.write("x")
+        os.link(os.path.join(other, "a.html"), os.path.join(self.seat, "reports", "b.html"))
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "b.html"))
+        self.assertEqual(rc, 2, o)
+        with open(os.path.join(other, "a.html")) as f:
+            self.assertEqual(f.read(), "x")
+
     def test_preview_never_writes_into_context_by_another_spelling(self):
         ctx = os.path.join(self.seat, "CONTEXT")
         if not os.path.isdir(ctx):
@@ -529,7 +553,6 @@ class SpecShape(NotifyCase):
     def test_a_temp_dir_that_holds_the_home_directory_is_no_temp_dir(self):
         # TMPDIR=/Users, say, would put all of ~/.claude inside the "temp" directory.
         from unittest import mock
-        tmp = os.path.realpath(tempfile.gettempdir())
         other = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, other, True)
         home = os.path.join(other, "home")
@@ -538,8 +561,8 @@ class SpecShape(NotifyCase):
                 mock.patch.object(notify.tempfile, "gettempdir", return_value=other):
             rc, o = self.run_notify(self.spec(), "--preview", os.path.join(other, "p.html"))
         self.assertEqual(rc, 2, o)
+        self.assertIn("a preview may go only in", o)
         self.assertFalse(os.path.exists(os.path.join(other, "p.html")))
-        self.assertTrue(tmp)
 
     def test_no_password_entry_refuses_the_preview(self):
         from unittest import mock
