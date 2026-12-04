@@ -37,6 +37,8 @@ _NUMBER = re.compile(r"\d+")
 #     ends glued to one, so SHAs, IPs, dates, times and build strings are not phones. With a leading
 #     "+" it is a phone number at 10 to 15 digits; without, at 10 to 12, and needs more than one
 #     group (one bare group is a long number); 13 to 15 digits without a "+" are card-like.
+#   * A window with no "+" that the rest of its run takes to 13 or more digits is card-like to the
+#     end of the run ("1 23 45 67 89 01 23"); a date or a time before it stays outside.
 #   * Where a card-like number and a phone window overlap, the two together are masked whole.
 _GROUP = re.compile(r"\d+")
 _WORD = re.compile(r"\w")
@@ -46,7 +48,6 @@ _RUNS_ON = re.compile(r"[ ()\-]{1,3}\d")
 _RUNS_IN = re.compile(r"\d[ ()\-]{1,3}\Z")
 _MASKED_EMAIL_REST = re.compile(r"\*\*\*@[^\s@]+\.[^\s@.]+")
 _PHONE_DIGITS = (10, 15)
-_PHONE_DIGITS_NO_PLUS = 12
 _CARD_MIN_DIGITS = 13
 
 
@@ -247,9 +248,9 @@ def _card_spans(s: str) -> list:
 
 
 def _phone_windows(s: str) -> list:
-    """``(start, end, plus, groups, digits, widest group)`` of each window of 10 to 15 digits,
-    left to right; at each segment the shortest window that may end there is taken, or after a
-    leading "+" the longest."""
+    """``(start, end, plus, groups, digits, widest group, digits after, chain end)`` of each window
+    of 10 to 15 digits, left to right; at each segment the shortest window that may end there is
+    taken, or after a leading "+" the longest. "Digits after" counts the rest of its chain."""
     out = []
     for chain in _chains(s):
         segs = [[chain[0]]]
@@ -259,6 +260,9 @@ def _phone_windows(s: str) -> list:
             else:
                 segs[-1].append(m)
         sizes = [sum(len(m.group()) for m in seg) for seg in segs]
+        rest = [0] * (len(segs) + 1)                 # rest[k]: digits in segments k and after
+        for k in range(len(segs) - 1, -1, -1):
+            rest[k] = rest[k + 1] + sizes[k]
         i = 0
         while i < len(segs):
             first = segs[i][0].start()
@@ -285,7 +289,7 @@ def _phone_windows(s: str) -> list:
                 j, n = taken
                 groups = [m for seg in segs[i:j + 1] for m in seg]
                 out.append((start, segs[j][-1].end(), plus, len(groups), n,
-                            max(len(m.group()) for m in groups)))
+                            max(len(m.group()) for m in groups), rest[j + 1], segs[-1][-1].end()))
                 i = j + 1
             else:
                 i += 1
@@ -298,13 +302,13 @@ def _number_spans(s: str) -> list:
     bare group, left to ``mask_numbers``). Card-like numbers are found first; a phone window that
     overlaps one is merged into it, and the union is a card."""
     spans = [(a, b, "card", 0) for a, b in _card_spans(s)]
-    for a, b, plus, groups, n, widest in _phone_windows(s):
-        if plus:
-            kind = "phone"
-        elif groups == 1:
-            kind = "number"
-        else:
-            kind = "phone" if n <= _PHONE_DIGITS_NO_PLUS else "card"
+    for a, b, plus, groups, n, widest, after, chain_end in _phone_windows(s):
+        if not plus and (groups > 1 or after) and n + after >= _CARD_MIN_DIGITS:
+            # The window and the rest of its run make 13 or more digits: card-like to the end.
+            spans.append((a, chain_end, "card", widest))
+            continue
+        # Past the line above, a grouped window with no "+" holds 10 to 12 digits: a phone number.
+        kind = "phone" if plus or groups > 1 else "number"
         spans.append((a, b, kind, widest))
     merged = []
     for a, b, kind, widest in sorted(spans):

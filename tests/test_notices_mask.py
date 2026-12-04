@@ -264,6 +264,11 @@ class PhoneTests(unittest.TestCase):
                         ("2026-12-04 4111-1111-1111-1111 paid", "2026-12-04 [number] paid")):
             with self.subTest(s=s):
                 self.assertEqual(mask.mask_text(s), want)
+        # A window of 13 to 15 digits without a "+" is card-like too, even in short groups.
+        for raw in ("12-34-56 78-90-12-34", "1 23 45 67 89 01 23"):
+            with self.subTest(raw=raw):
+                self.assertEqual(mask.mask_text("ref %s ok" % raw), "ref [number] ok")
+                self.assertIn("card number", mask.leak_kinds("ref %s ok" % raw))
         # Not card-like: groups of 1 or 2 digits (dates), or fewer than 13 digits.
         for s in ("2026-12-01 2026-12-07", "2026-12-01 - 2026-12-07", "555-0100 1234",
                   "years 2024 2025 2026"):
