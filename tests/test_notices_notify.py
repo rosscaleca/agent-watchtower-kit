@@ -439,6 +439,76 @@ class SpecShape(NotifyCase):
         rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
         self.assertEqual(rc, 0, o)
 
+    # NIO-7, final: a preview goes only into the seat's existing reports/ or the system temp dir
+    def test_preview_into_reports_or_the_temp_dir_writes(self):
+        os.makedirs(os.path.join(self.seat, "reports"))
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        for out in (os.path.join(self.seat, "reports", "p.html"), os.path.join(other, "p.html")):
+            with self.subTest(out=out):
+                rc, o = self.run_notify(self.spec(), "--preview", out)
+                self.assertEqual(rc, 0, o)
+                self.assertTrue(os.path.isfile(out))
+
+    def test_preview_anywhere_else_is_refused(self):
+        stray = os.path.join(os.path.dirname(os.path.realpath(tempfile.gettempdir())), "kit-preview-stray.html")
+        self.addCleanup(lambda: os.path.exists(stray) and os.remove(stray))
+        home = os.path.join(os.path.expanduser("~"), "kit-preview-no-such-dir", "x.html")
+        for out in (os.path.join(tempfile.gettempdir(), "..", "kit-preview-stray.html"), home,
+                    os.path.join(self.seat, "context", "x.html")):
+            with self.subTest(out=out):
+                rc, o = self.run_notify(self.spec(), "--preview", out)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+                self.assertIn("reports/", o)
+                self.assertIn("temp", o)
+        self.assertFalse(os.path.exists(stray))
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "context", "x.html")))
+
+    def test_a_temp_dir_in_the_home_directory_is_no_temp_dir(self):
+        # gettempdir() follows $TMPDIR, which the caller sets (TMPDIR=~/.claude, say).
+        from unittest import mock
+        os.makedirs(os.path.join(self.seat, "reports"))
+        tmp = os.path.realpath(tempfile.gettempdir())
+        for home in (tmp, os.path.dirname(tmp)):
+            with self.subTest(home=home), mock.patch.object(notify, "_home", return_value=home):
+                other = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, other, True)
+                rc, o = self.run_notify(self.spec(), "--preview", os.path.join(other, "p.html"))
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+                self.assertFalse(os.path.exists(os.path.join(other, "p.html")))
+                rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
+                self.assertEqual(rc, 0, o)
+
+    def test_preview_into_reports_before_it_exists_is_refused(self):
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview"), o)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "reports")))
+
+    def test_preview_through_a_symlink_is_refused(self):
+        reports = os.path.join(self.seat, "reports")
+        os.makedirs(reports)
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        outside = os.path.join(other, "target.html")          # in the temp dir, but not where it says
+        home = os.path.join(os.path.expanduser("~"), "kit-preview-no-such-dir", "y.html")
+        for name, target in (("to-temp.html", outside), ("to-home.html", home)):
+            link = os.path.join(reports, name)
+            os.symlink(target, link)
+            with self.subTest(target=target):
+                rc, o = self.run_notify(self.spec(), "--preview", link)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+                self.assertIn("symlink", o)
+        self.assertFalse(os.path.exists(outside))
+        # A directory symlink inside reports/ that leads out is refused too (realpath of the parent).
+        os.symlink(os.path.join(self.seat, "context"), os.path.join(reports, "ctx"))
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(reports, "ctx", "z.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "context", "z.html")))
+
 
 class Failures(NotifyCase):
     # NIO-6: a send command that cannot start sent nothing, so its pending row is closed

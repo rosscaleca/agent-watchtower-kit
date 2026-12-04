@@ -3,6 +3,7 @@
 
     python3 -I notices/notify.py <spec.json> --seat <seat dir> [--preview <out.html>]
 
+A preview goes only in the seat's existing ``reports/`` or the system temp directory.
 Exit 0 sent, previewed or already sent; 2 refused, nothing sent; 3 send failed or not verified, or
 verified but not logged. Output is only the status lines; the body is never printed. Stdlib only.
 """
@@ -11,9 +12,11 @@ import unicodedata
 from html.parser import HTMLParser
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -85,6 +88,45 @@ def _inside(seat, path):
     base = os.path.realpath(seat)
     target = os.path.realpath(path)
     return target == base or target.startswith(base + os.sep)
+
+
+def _under(path, base):
+    return path.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def _home():
+    """The user's home from the password database: unlike ``$HOME``, the caller cannot set it."""
+    return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def preview_problem(seat, preview, log_path):
+    """Why ``--preview`` may not write to ``preview``, or None. It may write only inside the
+    seat's existing ``reports/`` or the system temp directory, judged on the realpath of both the
+    file and its directory; never through a symlink, never inside ``context/``, never on the log.
+    A preview anywhere else could overwrite a file the guards rely on (``~/.claude/settings.json``,
+    the outbound guard's host config) with HTML."""
+    where = ("the seat's reports/ directory (it must exist) or the system temp directory (%s)"
+             % tempfile.gettempdir())
+    if os.path.islink(preview):
+        return "the path is a symlink; write the preview to %s" % where
+    allowed = []
+    tmp, home = os.path.realpath(tempfile.gettempdir()), _home()
+    # gettempdir() follows $TMPDIR, which the caller sets: a "temp" dir that is / or the home
+    # directory (~/.claude, say) or inside it is no temp dir.
+    if tmp != os.sep and tmp != home and not _under(tmp, home):
+        allowed.append(tmp)
+    reports = os.path.join(seat, "reports")
+    if os.path.isdir(reports) and not os.path.islink(reports):
+        allowed.append(os.path.realpath(reports))
+    target = os.path.realpath(preview)
+    parent = os.path.realpath(os.path.dirname(os.path.abspath(preview)))
+    if not os.path.isdir(parent):
+        return "its directory does not exist; write the preview to %s" % where
+    if not any(_under(target, d) and (parent == d or _under(parent, d)) for d in allowed):
+        return "a preview may go only in %s" % where
+    if _inside(os.path.join(seat, "context"), target) or target == os.path.realpath(log_path):
+        return "never inside the seat's context/ or on its log; use %s" % where
+    return None
 
 
 def load_settings(seat):
@@ -289,9 +331,9 @@ def run(spec_path, seat, preview):
         _refuse("an ack to a correspondent must have the subject %r exactly" % (prefix + ACK_SUBJECT))
 
     if preview:                                                      # 7
-        if _inside(os.path.join(seat, "context"), preview) or \
-                os.path.realpath(preview) == os.path.realpath(log_path):
-            _refuse("--preview must not write inside the seat's context/ directory or over its log")
+        problem = preview_problem(seat, preview, log_path)
+        if problem:
+            _refuse("--preview: %s" % problem)
         with open(preview, "w", encoding="utf-8", errors="backslashreplace") as f:
             f.write(html_body)
         print("preview: %s (%d bytes html, %d bytes text)"

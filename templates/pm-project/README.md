@@ -47,7 +47,7 @@ Every mail the seat sends goes through `notices/notify.py`
 cd ~/PM/<client>
 cp context/recipients.example.json context/recipients.json
 cp context/notices.example.json context/notices.json
-mkdir -p .claude && cp settings.example.json .claude/settings.json
+mkdir -p .claude reports && cp settings.example.json .claude/settings.json
 ```
 
 Then edit both JSON files for the client: every address, prefix, brand and
@@ -126,9 +126,10 @@ path of the host config>` prints that block for `~/.claude/settings.json`
 7. The seat's mail wrapper `bin/mail_cli.py` is present in this directory
    and imports `notices/guard.py` ([the send command](../../docs/notices.md#the-send-command)),
    `context/recipients.json` and `context/notices.json` are filled in, and
-   one owner notice has passed both ways: a `--preview` through
-   `notices/notify.py`, then a send that printed `sent+verified: id=…` and
-   arrived. Send it to an `owner_other` address to see the always-cc too:
+   one owner notice has passed both ways: a `--preview` into `reports/`
+   through `notices/notify.py` (it writes a preview only there or in the
+   system temp directory), then a send that printed `sent+verified: id=…`
+   and arrived. Send it to an `owner_other` address to see the always-cc too:
    a notice to the `always_cc` address itself carries no copy of it. Until
    both pass, the seat has no verified way to escalate and is **not live**.
 
