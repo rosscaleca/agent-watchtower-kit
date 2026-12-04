@@ -191,8 +191,8 @@ class GuardTests(unittest.TestCase):
 
     # Six digits, the usual length of a one-time code, is already a long number
     def test_six_digit_code_is_a_long_number_and_five_is_not(self):
-        self.assertIn("long number", guard.leak_findings("your code is 482913", {}))
-        self.assertNotIn("long number", guard.leak_findings("your code is 48291", {}))
+        self.assertIn("long number", guard.leak_findings("your code is 555010", {}))
+        self.assertNotIn("long number", guard.leak_findings("your code is 55501", {}))
 
     # An address with a quoted local part is still an address
     def test_quoted_local_part_is_an_email_address(self):

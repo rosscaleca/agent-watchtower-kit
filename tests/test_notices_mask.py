@@ -150,6 +150,13 @@ class AddressShapeTests(unittest.TestCase):
         glued = 'x"5"@acme.example'
         self.assertEqual(mask.leak_kinds(glued), ["email address"])
         self.assertEqual(mask.mask_email("a " + glued), "a " + glued)
+        # A "domain" that runs straight into another "@" is no domain: the next address takes it.
+        self.assertEqual(mask.mask_text('"ab"@5a0.55-5@0+0.55'), '"ab"@5***@0+0.55')
+        # A quoted local part that starts with a digit keeps no digit: it was a long number.
+        digits = 'mail "5550100"@acme.example now'
+        self.assertEqual(mask.mask_text(digits), "mail ****@acme.example now")
+        self.assertEqual(mask.mask_email(digits), "mail ****@acme.example now")
+        self.assertEqual(mask.check_snapshot({"a": mask.mask_text(digits)}), [])
 
     # Credentials in a URL are masked whole, user name included
     def test_credentials_in_a_url(self):
@@ -212,14 +219,17 @@ class PhoneTests(unittest.TestCase):
         corpus = list(self.FORMATTED) + list(self.NOT_PHONES) + [
             "acct 555010012345", "+15550100123", "(555) 0100123", "+1 555 0100123", "id 12345 and 555 010 0123",
             "555-010-0123, 555-010-0124 and +44 20 7946 0958", "pat@acme.example 203.0.113.9 5550100123",
-            '0_0"b0499:785b()-x"5"@_6-/64.0@x97._"2@', "card 4111 1111 1111 1111 and 4111 1111 11111",
-            '801(9 "4341066"@6.697(7', "555-010-0123 10:00", "75-174-8709 8  2578708-4-874-4651-462 4 3-6-61-0",
-            "16:05 0 5136420-143039 134 and 121-6997-0461-918--62"]
+            # Shapes that once tripped the masker, rebuilt from invented digits.
+            '0_0"b0000:000b()-x"5"@_5-/55.0@x00._"0@', "card 4111 1111 1111 1111 and 4111 1111 11111",
+            '500(5 "5550100"@5.555(0', "555-010-0123 10:00", "55-555-0100 0  5550100-0-555-0100-555 0 0-0-00-0",
+            "16:05 0 5550100-555010 555 and 555-0100-0100-555--00", ": 005500:05 0-055--0-5500:-5-05"]
         for s in corpus:
             with self.subTest(s=s):
                 before = mask.mask_numbers(mask.mask_ip(mask.mask_email(s)))
                 shown = Counter(c for c in mask.mask_text(s) if c.isdigit())
                 self.assertFalse(shown - Counter(c for c in before if c.isdigit()), mask.mask_text(s))
+                # And what the masker writes, the detector accepts.
+                self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [], mask.mask_text(s))
 
     # A shorter number in front of a phone number, with a space between (a date, a time, a
     # version), does not hide it: the shape of an SMS log line.
@@ -241,6 +251,31 @@ class PhoneTests(unittest.TestCase):
                 self.assertIn("a: raw phone", mask.check_snapshot({"a": s}))
                 self.assertIn("phone number", guard.leak_findings(s, {}))
                 self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
+
+    # A "+" starts a number of its own: a time, a version or a label glued in front with a colon or
+    # a dot does not hide it, in the masker or the detector.
+    PLUS_AFTER_PUNCTUATION = {
+        "16:05:+00 0 00 00 01 23": "16:05:\u20260123",
+        "16:05:+00 00 00 01 23": "16:05:\u20260123",
+        "ref 7.+1 555 010 012": "ref 7.\u20260012",
+        "id:42:+1 555 010 0123": "id:42:\u20260123",
+        "16:05:29:+15550100123,STOP": "16:05:29:[number],STOP",
+    }
+
+    def test_a_plus_number_after_a_colon_or_a_dot_is_found(self):
+        from notices import guard
+        for s, want in self.PLUS_AFTER_PUNCTUATION.items():
+            with self.subTest(s=s):
+                self.assertEqual(mask.mask_text(s), want)
+                self.assertIn("phone number", mask.leak_kinds(s))
+                self.assertIn("a: raw phone", mask.check_snapshot({"a": s}))
+                self.assertIn("phone number", guard.leak_findings(s, {}))
+                self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
+        # A "+" glued to a letter, a digit or another "+" is still no start; the digits after it
+        # are a number of their own.
+        for s in ("x+1 555 010 0123", "9+1 555 010 0123", "++1 555 010 0123"):
+            with self.subTest(s=s):
+                self.assertEqual(mask.mask_text(s), s[:3] + " \u20260123")
 
     # A grouped run of 13 or more digits with no leading "+" is card-like: masked whole, keeping
     # no digit, and detected. Two phone numbers with only a space between them are such a run.
@@ -265,7 +300,7 @@ class PhoneTests(unittest.TestCase):
             with self.subTest(s=s):
                 self.assertEqual(mask.mask_text(s), want)
         # A window of 13 to 15 digits without a "+" is card-like too, even in short groups.
-        for raw in ("12-34-56 78-90-12-34", "1 23 45 67 89 01 23"):
+        for raw in ("55-50-10 05-55-01-00", "5 55 01 00 55 01 00"):
             with self.subTest(raw=raw):
                 self.assertEqual(mask.mask_text("ref %s ok" % raw), "ref [number] ok")
                 self.assertIn("card number", mask.leak_kinds("ref %s ok" % raw))
@@ -284,6 +319,12 @@ class PhoneTests(unittest.TestCase):
 
     # Only the masker's own tokens are skipped as already masked: "…" and exactly four digits that
     # run on to nothing, and one letter of a masked address. Text that only looks like them counts.
+    def test_the_masker_never_writes_a_tail_that_digits_follow(self):
+        # "…0123" counts as masked only where no digit follows it, so a phone number that more digits
+        # follow on the line is masked whole, in one pass of mask_phones as in mask_text.
+        self.assertEqual(mask.mask_text("555-010-0123 10:00"), "[number] 10:00")
+        self.assertEqual(mask.mask_phones("+1 55 50 10 00 55 50 10 00 55 50"), "[number] 00 55 50")
+
     def test_text_that_mimics_masked_output_is_still_detected(self):
         for s, kind in (("\u20261234 5678 9012", "phone number"), ("\u20261234-5678-9012-3456", "card number"),
                         ("\u20261234 5678 9012 3456", "card number"),

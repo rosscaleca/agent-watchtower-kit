@@ -11,7 +11,9 @@ _NOT_ADDR = r'\s@"<>(),;:'
 _EMAIL = re.compile(
     r'(?<![^%s])[^%s]+@(?:[^%s.]+\.)+[^%s.]+' % ((_NOT_ADDR,) * 4))
 # A quoted local part ("pat lee"@acme.example) is legal, if rare; the class above stops at '"'.
-_QUOTED_EMAIL = re.compile(r'(?<![^%s])"([^"\r\n]{1,64})"@((?:[^%s.]+\.)+[^%s.]+)' % ((_NOT_ADDR,) * 3))
+# Its domain ends where an address can: never right before "@" or inside a label.
+_QUOTED_EMAIL = re.compile(r'(?<![^%s])"([^"\r\n]{1,64})"@((?:[^%s.]+\.)+[^%s.]+)(?![^\s"<>(),;:.])'
+                           % ((_NOT_ADDR,) * 3))
 _QUOTED_EMAIL_LEAK = re.compile(r'"[^"\r\n]{1,64}"@(?:[^%s.]+\.)+[^%s.]+' % ((_NOT_ADDR,) * 2))
 # The user name and password in a URL (https://user:pw@host/); masked whole, never one part of it.
 _URL_USERINFO = re.compile(r"(?<=://)[^/?#\s@]+@")
@@ -210,6 +212,12 @@ def _free_before(s: str, i: int) -> bool:
     return not (_WORD.match(c) or c == "+" or (c in ".:" and i > 1 and s[i - 2].isdigit()))
 
 
+def _free_before_plus(s: str, i: int) -> bool:
+    """A "+" at ``i`` starts a number unless a letter, a digit, an underscore or another "+" is
+    glued to it: after a colon or a dot it is still a fresh start ("16:05:+1 555 010 0123")."""
+    return i == 0 or not (_WORD.match(s[i - 1]) or s[i - 1] == "+")
+
+
 def _free_after(s: str, j: int) -> bool:
     """Nothing glues position ``j`` to what comes after it."""
     if j >= len(s):
@@ -232,7 +240,9 @@ def _card_spans(s: str) -> list:
         if run:
             runs.append(run)
         for run in runs:
-            while run and not _free_before(s, run[0].start() - (s[run[0].start() - 1:run[0].start()] == "+")):
+            while run and not (_free_before_plus(s, run[0].start() - 1)
+                               if s[run[0].start() - 1:run[0].start()] == "+"
+                               else _free_before(s, run[0].start())):
                 run = run[1:]
             while run and not _free_after(s, run[-1].end()):
                 run = run[:-1]
@@ -270,7 +280,7 @@ def _phone_windows(s: str) -> list:
             if i > 0:                      # after a space inside the chain: always a fresh start
                 start, ok = first - (before == "("), True
             elif before == "+":
-                start, ok = first - 1, _free_before(s, first - 1)
+                start, ok = first - 1, _free_before_plus(s, first - 1)
             elif before == "(":
                 start, ok = (first - 1 if _free_before(s, first - 1) else first), True
             else:
