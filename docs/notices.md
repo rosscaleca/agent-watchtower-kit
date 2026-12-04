@@ -10,13 +10,13 @@ Every notice goes out through `notices/notify.py`, which guards, renders, sends,
 
 | | Alert | Report (digest) |
 |---|---|---|
-| When | At once for a Critical finding, within the hour for a High one ([severity](#severity)), or when the seat's own checks are failing | On schedule, every time, even when there is nothing to say |
+| When | Within the hour for a Critical or High finding, or a Medium one where the admin asked for a heads-up ([severity](#severity)), or when the seat's own checks are failing | On schedule, every time, even when there is nothing to say |
 | `kind` | `findings`, or `fail` for the seat's own failure | `heartbeat` |
 | `client_id` | `<seat>-alert-<YYYYMMDD>-<HH>-<n>`; `<seat>-fail-<YYYYMMDD>-<HH>` for a `fail` | `<seat>-digest-<YYYYMMDD>` |
 | Subject | `<prefix><label>: <one line>`, e.g. `<prefix>Critical: …` | `<prefix>Daily digest — <YYYY-MM-DD>` |
 | Holds | The new findings, fenced untrusted text, recommended actions | Where everything stands: open findings, what closed, counts and ids, watcher coverage |
 
-**Alert only for Critical and High.** Everything else waits for the digest. Why: an alert interrupts, and a seat that alerts on everything trains its owner to ignore alerts, the Critical one included.
+**Alert only for Critical and High,** plus a same-hour heads-up for a Medium where the admin asked for one. Everything else waits for the digest. Why: an alert interrupts, and a seat that alerts on everything trains its owner to ignore alerts, the Critical one included.
 
 **A finding alerts once.** After its alert, it lives in the digest's open findings until it closes. A seat that re-alerts every hour on the same open finding is noise; one that never mentions it again lets it drop out of sight.
 
@@ -92,12 +92,12 @@ The digest's sections, always in this order:
 
 ## Severity
 
-Two scales, with two jobs. **When to notify** is set by the severity table in [monitoring by system](systems/README.md#severity-and-notices): Critical, High, Medium, Low and Informational, with an alert at once for Critical and within the hour for High. Everything else goes in the digest. **What a notice shows** is the seat's judgement as one of four labels, and only these, each mapped from that table:
+Two scales, with two jobs. **When to notify** is set by the severity table in [monitoring by system](systems/README.md#severity-and-notices): Critical, High, Medium, Low and Informational, with an alert within the hour for Critical and High, and a same-hour heads-up for Medium where the admin asked for one. Everything else goes in the digest. **What a notice shows** is the seat's judgement as one of four labels, and only these, each mapped from that table:
 
 | Label | From the severity | Meaning | Goes out |
 |---|---|---|---|
-| **Critical** | Critical | Likely harm now: an account or a system that looks compromised, data leaving | An alert at once, then the digest until closed |
-| **Needs attention** | High or Medium | Should be looked at soon: a strong signal (High) or a risky change (Medium), nothing confirmed burning | High: an alert within the hour, then the digest until closed. Medium: the digest |
+| **Critical** | Critical | Likely harm now: an account or a system that looks compromised, data leaving | An alert within the hour, then the digest until closed |
+| **Needs attention** | High or Medium | Should be looked at soon: a strong signal (High) or a risky change (Medium), nothing confirmed burning | High: an alert within the hour, then the digest until closed. Medium: the digest, or a same-hour heads-up where the admin asked for one |
 | **Routine** | Low (or Informational) | Hygiene, posture and expected activity, counted | The digest's counts |
 | **Likely benign** | A finding judged benign | Looked unusual, checked, and explained | The digest, with the explanation, once |
 
@@ -106,10 +106,10 @@ The renderer also badges a vendor's own severity as the vendor gave it (Critical
 ## Sending: preview, send, verify, log
 
 1. **Write the spec** to a file with the Write tool, for example `reports/<client_id>.json`. The [spec's fields](#the-spec) are below.
-2. **Preview:** `python3 -I <kit>/notices/notify.py reports/<client_id>.json --seat <seat dir> --preview reports/<client_id>.html`. This runs every guard and the prefix check, then writes the HTML, and sends and logs nothing. Exit 2 is a refusal, with the reason printed: fix the spec, never the guard. For a notice the owner has named as standing (the digest, an alert), the preview is the seat's own check; anything else is shown to the owner before it is sent.
+2. **Preview:** `python3 -I <kit>/notices/notify.py reports/<client_id>.json --seat <seat dir> --preview reports/<client_id>.html`. This runs every guard and the prefix check, then writes the HTML, and sends and logs nothing. It refuses a preview path inside the seat's `context/` or on its log. Exit 2 is a refusal, with the reason printed: fix the spec, never the guard. For a notice the owner has named as standing (the digest, an alert), the preview is the seat's own check; anything else is shown to the owner before it is sent.
 3. **Send:** the same command without `--preview`. `notify.py` never prints the body, only status lines.
-4. **Verify:** it reads the send command's reply, and counts the mail as sent only if the provider says `status` `sent` and the recipients match what the guard allowed. Exit 0 prints `sent+verified: id=<message id> to=… cc=…`, or `already sent: id=…` for an id it has sent before. Exit 3 is `send NOT verified`: the mail may or may not have gone. Read its status at the provider before anything else, and only then retry ([a failed send may still have sent](agent-email.md#sending)).
-5. **Log:** `notify.py` writes the log itself (`reports/mail.tsv` unless `log` says otherwise), a tab-separated file with the columns `logged_utc state kind audience client_id message_id to subject`. It adds a `pending` row before the send and a `sent` row after it is verified. A `pending` row with no `sent` row blocks any resend of that id until a human has read the status and removed the row. The seat records the message id wherever its routine keeps state, and names it in the next digest.
+4. **Verify:** it reads the send command's reply, and counts the mail as sent only if the provider says `status` `sent` and the recipients match what the guard allowed. Exit 0 prints `sent+verified: id=<message id> to=… cc=…`, or `already sent: id=…` for an id it has sent before. Exit 3 is `send NOT verified`: the mail may or may not have gone. Read its status at the provider before anything else, and only then retry ([a failed send may still have sent](agent-email.md#sending)). Exit 3 also follows `sent+verified: id=… — NOT logged`: the mail went, but its `sent` row could not be written. Record it by hand before anything else; its `pending` row still blocks a resend.
+5. **Log:** `notify.py` writes the log itself (`reports/mail.tsv` unless `log` says otherwise), a tab-separated file with the columns `logged_utc state kind audience client_id message_id to subject`. It adds a `pending` row before the send and a `sent` row after it is verified. If the send command cannot even start (a wrong path in `send_command`, say), nothing was sent: it adds an `unsent` row, which closes that `pending` row, and exits 2. Fix `send_command` and run it again. Any other `pending` row with no `sent` row blocks any resend of that id until a human has read the status and removed the row. The seat records the message id wherever its routine keeps state, and names it in the next digest.
 
 ## Saying you escalated is not escalating
 
@@ -138,6 +138,8 @@ Any other key is refused, naming it, so a misspelt key cannot quietly switch a s
 ### `context/recipients.json`
 
 `owner`, `owner_other`, `correspondents`, `clients` and `agents` are lists of addresses, one list per audience; `always_cc` is the owner's address copied on every send to anyone else; `client_senders_file` names the seat's `senders.md`, whose allowlisted tier (the table under the heading whose first word is `Allowlisted`) joins the client audience.
+
+A key that differs from one of these only in case or separators (`always_CC`, `alwayscc`) is refused, naming it, since it would quietly drop what it carries; any other unknown key is ignored.
 
 `client_senders_file` is a path relative to the seat and must resolve inside it. If it resolves outside the seat, is missing, or yields no addresses, every send to the client audience, or to an address on no list, is refused with a reason naming the file and the cause, so a broken sender list is never mistaken for "not a known address". Owner mail is unaffected. A seat with no allowlisted senders yet leaves the key out, or `null`.
 
@@ -181,4 +183,4 @@ A spec is a JSON object with these fields and no others: a `brand`, `signature` 
 | `actions` | | A list of recommended actions, numbered |
 | `footer` | | A closing line above the signature |
 
-Every string is HTML-escaped wherever it lands, in the HTML and the text part alike.
+In the HTML part every string is HTML-escaped wherever it lands. The text part is plain text, so nothing in it is escaped. In both, the fence glyph is neutralised ([the fence](untrusted-input.md#the-fence)). A field inside `findings` or `sections` with the wrong shape (a `bullets` that is not a list, say) is refused, exit 2.

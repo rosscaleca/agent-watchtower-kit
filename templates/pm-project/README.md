@@ -76,9 +76,10 @@ together.
 `settings.example.json` holds project-level `permissions.deny` rules:
 
 - direct Bash calls to the send verbs (`send_message`, `reply_to_message`,
-  `forward_message`, `send_draft`) of the wrapper (`mail_cli.py`) and of
-  the raw inbox CLI (`inbox_cli.py`), so the agent sends only through
-  `notices/notify.py`. notify.py runs the wrapper as its own subprocess,
+  `forward_message`, `send_draft`) and the routing verbs (`update_routing`,
+  `set_forwarding`) of the wrapper (`mail_cli.py`) and of the raw inbox CLI
+  (`inbox_cli.py`), so the agent sends only through `notices/notify.py`
+  and never re-routes future mail. notify.py runs the wrapper as its own subprocess,
   which these rules do not reach. The leading `*` in each rule catches
   path and interpreter variants (`python3 bin/…`, `./bin/…`);
 - `Edit` on `context/recipients.json` and `context/notices.json`, the files
@@ -127,8 +128,9 @@ path of the host config>` prints that block for `~/.claude/settings.json`
    `context/recipients.json` and `context/notices.json` are filled in, and
    one owner notice has passed both ways: a `--preview` through
    `notices/notify.py`, then a send that printed `sent+verified: id=…` and
-   arrived, with the always-cc. Until both pass, the seat has no verified
-   way to escalate and is **not live**.
+   arrived. Send it to an `owner_other` address to see the always-cc too:
+   a notice to the `always_cc` address itself carries no copy of it. Until
+   both pass, the seat has no verified way to escalate and is **not live**.
 
 ## Acceptance test (run once per instantiation, before go-live)
 
