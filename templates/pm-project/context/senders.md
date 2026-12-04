@@ -16,7 +16,10 @@ Intake requires BOTH: the sender is listed here AND the wake line carried
 ## Known, not allowlisted
 
 Named in `client.md` but not above: read, never file from, surface in the
-digest. Reply only on {{OPERATOR}}'s word.
+digest. Reply only on {{OPERATOR}}'s word, through `notices/notify.py`
+with `approved` recording it — never the provider's reply verb. notify.py
+refuses an address on no list in `context/recipients.json`, and that file
+too changes only on {{OPERATOR}}'s typed word.
 
 ## Everyone else
 

@@ -78,6 +78,9 @@ adds its own sources, permissions and detectors.
   the alarm.
 - **Cross-system matches raise severity**, for example the same IP or device in an endpoint
   detection and a cloud finding.
+- **This table sets when to notify; a notice shows a label.** A finding's notice labels it
+  Critical, Needs attention (High or Medium), Routine (Low or Informational) or Likely benign:
+  [notices](../notices.md#severity) has the mapping and the structure of the mail.
 
 ### Failure handling
 

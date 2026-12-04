@@ -132,6 +132,46 @@ hook profile:
     echo 'it. To serve only sessions in the seat project, set the session roots too (this'
     echo 'host only; opt-in): just session-roots {{profile}} <absolute project root> ...'
 
+# Print the PreToolUse settings.json block for the outbound-send guard: `just outbound-guard /Users/you/.config/watchtower/outbound.json`
+outbound-guard config:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{config}}" in
+        /*) ;;
+        *) echo "refusing a relative config path: {{config}} (just runs recipes from the Watchtower checkout, so it would resolve there, not where you are; pass an absolute path)" >&2; exit 1 ;;
+    esac
+    echo 'Add to ~/.claude/settings.json (merge into any existing "hooks" object):'
+    echo ''
+    python3 -I "{{repo}}/hooks/outbound_guard.py" --print-settings --config "{{config}}"
+    echo ''
+    echo '"onFailure": "block" makes a hook that times out or cannot start block the call instead of'
+    echo 'letting it through; it needs Claude Code v2.1.295 or later.'
+    echo ''
+    echo 'The policy (SMS on/off, listed numbers, owner addresses, caps) lives in that host config,'
+    echo 'never in the seat: the hook reads nothing from the seat directory. It refuses to run'
+    echo '(denies send-shaped tools) if the config sits inside a seat root or is writable by group'
+    echo 'or others. That is a tripwire, not a wall: it stops a confused or injected agent and makes'
+    echo 'a deliberate bypass a visible edit. The CONFIG file and its directory must not be writable'
+    echo 'by the agent'"'"'s OS user (owned by another user, say). The state dir'
+    echo '(~/.local/state/watchtower/outbound) must stay writable: the hook runs as that same user'
+    echo 'and denies every text when it cannot record one.'
+    echo ''
+    echo 'As a second layer, not a wall, deny Claude Code edits to the config in ~/.claude/settings.json'
+    echo '(an Edit rule covers the Write tool too; a Write(...) rule never matches):'
+    echo ''
+    echo '  {"permissions": {"deny": ["Edit(~/.config/watchtower/outbound.json)"]}}'
+    echo ''
+    echo 'or Edit(//home/someone/.config/watchtower/outbound.json), with a double slash for an absolute'
+    echo 'path. A single-slash Edit(/home/someone/...) rule is anchored at the project and protects nothing.'
+    echo ''
+    echo 'To stop a project from ever sending, put a deny in THAT project'"'"'s .claude/settings.json'
+    echo '(not the global file; real tool names come from the seat'"'"'s connector):'
+    echo ''
+    echo '  {"permissions": {"deny": ["mcp__sms-connector__send_message"]}}'
+    echo ''
+    echo 'The config shape is in {{repo}}/hooks/outbound_guard.example.json. The guard fails CLOSED:'
+    echo 'an unreadable config, a crash or unreadable input denies. SMS stays off until a seat enables it.'
+
 # Opt-in, this host only: the project roots whose sessions a profile's Stop hook serves; any other session's hook does nothing. `just session-roots acme ~/Development/acme` sets (absolute paths only), no roots shows, `--clear` removes
 [no-cd]
 [positional-arguments]

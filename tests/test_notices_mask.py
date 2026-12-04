@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""``notices/mask.py``: the privacy helpers a seat runs before it uploads a dashboard snapshot.
+
+These pin what is masked (emails, IPs, long digit runs), what is left alone (timestamps,
+short numbers), and that ``check_snapshot`` names the path of a leak, never the value.
+"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+from notices import mask  # noqa: E402
+
+
+class MaskTests(unittest.TestCase):
+    def test_email(self):
+        self.assertEqual(mask.mask_email("contact pat.lee@acme.example now"), "contact p***@acme.example now")
+
+    def test_ipv4(self):
+        self.assertEqual(mask.mask_ip("from 203.0.113.45"), "from 203.0.x.x")
+
+    def test_ipv6(self):
+        self.assertEqual(mask.mask_ip("from 2001:db8:85a3::8a2e:370:7334"), "from 2001:db8:x::")
+
+    def test_numbers(self):
+        self.assertEqual(mask.mask_numbers("account 1234567 ok 1234"), "account [number] ok 1234")
+
+    def test_mask_text_order(self):  # emails and IPs before numbers
+        self.assertEqual(mask.mask_text("a 198.51.100.7 b j@acme.example c 99999"),
+                         "a 198.51.x.x b j***@acme.example c [number]")
+
+    def test_timestamps_untouched(self):
+        s = "2026-12-03T16:05:29Z at 16:05 on 11-23"
+        self.assertEqual(mask.mask_text(s), s)
+
+    def test_cut_device_name(self):
+        self.assertEqual(mask.cut_device_name("ACME-LT-07 - Pat's laptop"), "ACME-LT-07")
+        self.assertEqual(mask.cut_device_name("ACME-LT-07"), "ACME-LT-07")
+
+    def test_snapshot_meta(self):
+        self.assertEqual(mask.snapshot_meta("2026-12-03T16:00:00Z", ["runs"]),
+                         {"schema": 1, "generated_at": "2026-12-03T16:00:00Z", "sources": ["runs"]})
+
+    def test_check_snapshot_finds_raw_ip_and_email_in_nested_strings(self):
+        probs = mask.check_snapshot({"rows": [{"note": "seen 203.0.113.9"}, {"who": "pat@acme.example"}]})
+        self.assertEqual(len(probs), 2)
+        self.assertTrue(any("203.0.113.9" not in p and "rows[0].note" in p for p in probs))  # path named, value not echoed
+        self.assertFalse(any("pat@acme.example" in p for p in probs))
+
+    def test_check_snapshot_size(self):
+        self.assertTrue(mask.check_snapshot({"x": "a" * 300000}, max_bytes=256000))
+
+    def test_check_snapshot_clean(self):
+        self.assertEqual(mask.check_snapshot({"rows": [{"ip": "203.0.x.x"}]}), [])
+
+    def test_find_ips(self):
+        self.assertEqual(mask.find_ips("a 203.0.113.9 b 2001:db8::1 c 16:05:29 d 999.1.1.1"),
+                         ["203.0.113.9", "2001:db8::1"])
+
+    def test_find_emails(self):
+        self.assertEqual(mask.find_emails("x pat@acme.example, j***@acme.example y a.b@example.net"),
+                         ["pat@acme.example", "a.b@example.net"])
+
+    def test_ipv4_punctuation(self):
+        for src, want in (("seen 203.0.113.9.", "seen 203.0.x.x."), ("a 203.0.113.9, b", "a 203.0.x.x, b"),
+                          ("(203.0.113.9)", "(203.0.x.x)"), ("203.0.113.9:443", "203.0.x.x:443")):
+            self.assertEqual(mask.mask_text(src), want)
+            self.assertEqual(mask.find_ips(src), ["203.0.113.9"])
+
+    def test_version_string_untouched(self):
+        self.assertEqual(mask.mask_text("build 10.0.1.2.3 ok"), "build 10.0.1.2.3 ok")
+        self.assertEqual(mask.find_ips("build 10.0.1.2.3 ok"), [])
+
+    def test_ipv4_mapped_ipv6(self):
+        self.assertEqual(mask.mask_text("::ffff:203.0.113.9"), "0:0:x::")
+        self.assertEqual(mask.find_ips("::ffff:203.0.113.9"), ["::ffff:203.0.113.9"])
+
+    def test_ipv6_glued_to_words(self):
+        self.assertEqual(mask.mask_ip("addr:2001:db8::1"), "addr:2001:db8:x::")
+        self.assertEqual(mask.mask_ip("x_fe80::1"), "x_fe80:0:x::")
+
+    def test_bare_double_colon_left_alone(self):
+        self.assertEqual(mask.mask_text("a :: b"), "a :: b")
+        self.assertEqual(mask.find_ips("a :: b"), [])
+
+    def test_unicode_email(self):
+        self.assertEqual(mask.mask_email("mail Jos\u00e9@acme.example."), "mail J***@acme.example.")
+        self.assertEqual(mask.mask_email("p***@acme.example"), "p***@acme.example")
+
+    def test_check_snapshot_scans_keys_without_echo(self):
+        probs = mask.check_snapshot({"203.0.113.9": 3, "pat@acme.example": 2, "ok": {"203.0.113.9": 1}})
+        self.assertEqual(len(probs), 3)
+        for p in probs:
+            self.assertIn("key", p)
+            self.assertNotIn("203.0.113.9", p)
+            self.assertNotIn("pat@acme.example", p)
+
+    def test_check_snapshot_is_broader_than_masker(self):
+        # unvalidated IPv4 shape and an IPv6 glued to text are both flagged
+        self.assertTrue(mask.check_snapshot({"a": "999.1.1.1"}))
+        self.assertTrue(mask.check_snapshot({"a": "addr:2001:db8::1"}))
+        self.assertTrue(mask.check_snapshot({"a": "Jos\u00e9@acme.example"}))
+        self.assertEqual(mask.check_snapshot({"a": "p***@acme.example 2001:db8:x::"}), [])
+
+    def test_ipv6_glued_to_long_hex_run(self):
+        src = "f" * 210 + ":2001:db8::1"
+        self.assertIn("2001:db8::1", mask.find_ips(src)[0])
+        self.assertNotIn("2001:db8::1", mask.mask_text(src))
+        self.assertTrue(mask.check_snapshot({"a": src}))
+
+    def test_ipv6_in_middle_of_long_run(self):
+        src = "f" * 150 + ":2001:db8::1:" + "f" * 130
+        self.assertTrue(mask.find_ips(src))
+        self.assertNotIn("2001:db8", mask.mask_ip(src))
+        self.assertTrue(mask.check_snapshot({"a": src}))
+
+    def test_adversarial_runs_are_fast(self):
+        # Catches a return to quadratic behaviour (about 13 s per MB before the fix); not a benchmark.
+        import time
+        for src in ("a:" * 128000, "a:::" * 64000, ("f" * 40 + ":") * 6000):
+            for call in (mask.mask_text, lambda v: mask.check_snapshot({"a": v})):
+                t0 = time.time()
+                call(src)
+                self.assertLess(time.time() - t0, 5.0)
+
+    def test_email_with_star_in_local(self):
+        self.assertEqual(mask.mask_email("pa*t@acme.example a*b@acme.example"),
+                         "p***@acme.example a***@acme.example")
+        self.assertEqual(mask.find_emails("pa*t@acme.example"), ["pa*t@acme.example"])
+        self.assertTrue(mask.check_snapshot({"a": "pa*t@acme.example"}))
+        self.assertEqual(mask.mask_email("p***@acme.example"), "p***@acme.example")
+
+    def test_check_snapshot_every_at_sign(self):
+        self.assertTrue(mask.check_snapshot({"a": "x@y,pat@acme.example"}))
+        self.assertTrue(mask.check_snapshot({"a": "p***@y.example,pat@acme.example"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

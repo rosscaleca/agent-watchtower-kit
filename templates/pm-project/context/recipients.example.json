@@ -1,0 +1,9 @@
+{
+  "owner": ["owner@example.com"],
+  "owner_other": ["owner.personal@example.net"],
+  "correspondents": ["contractor@example.net"],
+  "clients": ["security-reports@acme.example"],
+  "agents": ["worker-seat@example.com"],
+  "always_cc": "owner@example.com",
+  "client_senders_file": "context/senders.md"
+}

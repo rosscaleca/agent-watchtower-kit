@@ -1,0 +1,42 @@
+{
+  "allow": [],
+  "deny": [
+    "mcp__sms-connector__delete_*",
+    "mcp__mail-connector__reply_*",
+    "mcp__mail-connector__*forward*",
+    "mcp__mail-connector__*routing*",
+    "mcp__mail-connector__*draft*"
+  ],
+  "send": [
+    {
+      "tool": "mcp__sms-connector__send_message",
+      "channel": "sms",
+      "to_fields": ["to", "recipients"],
+      "text_fields": ["text", "body"],
+      "allowed_fields": []
+    },
+    {
+      "tool": "mcp__mail-connector__send_email",
+      "channel": "email",
+      "to_fields": ["to", "cc", "bcc"],
+      "text_fields": ["body"],
+      "allowed_fields": ["subject"]
+    }
+  ],
+  "seats": {
+    "/Users/you/Development/acme": {
+      "sms": {
+        "enabled": false,
+        "numbers": ["+15550100123"],
+        "per_hour": 3,
+        "per_day": 10,
+        "max_chars": 160,
+        "default_country_code": null
+      },
+      "email_owner": ["owner@example.com"]
+    },
+    "/home/you/projects/acme-two": {
+      "email_owner": ["owner@example.com"]
+    }
+  }
+}
