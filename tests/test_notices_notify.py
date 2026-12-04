@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -562,6 +563,31 @@ class Failures(NotifyCase):
         rc, o = self.run_notify(self.spec())
         self.assertEqual(rc, 3)
         self.assertIn("message id=msg-0009", o)
+
+    def test_timeout_returns_even_when_a_grandchild_holds_the_pipe(self):
+        # A wrapper that hands the send to a helper process: the helper keeps the stdout pipe open
+        # after the wrapper is killed, and notify.py must not wait for it.
+        os.environ["FAKE_SEND_MODE"] = "grandchild"
+        old = notify.SEND_TIMEOUT
+        notify.SEND_TIMEOUT = 1
+        self.addCleanup(setattr, notify, "SEND_TIMEOUT", old)
+        pidfile = self.calls + ".grandchild"
+
+        def kill_helper():
+            try:
+                with open(pidfile) as f:
+                    os.kill(int(f.read()), 9)
+            except (OSError, ValueError):
+                pass
+        self.addCleanup(kill_helper)
+        start = time.monotonic()
+        rc, o = self.run_notify(self.spec())
+        took = time.monotonic() - start
+        self.assertEqual(rc, 3, o)
+        self.assertIn("timed out", o)
+        self.assertLess(took, 3.0)
+        self.assertTrue(os.path.exists(pidfile))
+        self.assertEqual([r[1] for r in self.log_rows()[1:]], ["pending"])
 
     def test_timeout_exit_3(self):
         os.environ["FAKE_SEND_MODE"] = "sleep"

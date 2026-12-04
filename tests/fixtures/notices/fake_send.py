@@ -38,6 +38,12 @@ elif mode == "odd-id":
     reply["id"] = "m\tx\ny"
 elif mode == "sleep":
     time.sleep(30)
+elif mode == "grandchild":       # a helper that outlives the command and keeps its stdout open
+    import subprocess
+    helper = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(6)"])
+    with open(calls + ".grandchild", "w", encoding="utf-8") as f:
+        f.write(str(helper.pid))
+    time.sleep(30)
 if mode == "non-utf8":            # one Latin-1 byte ahead of a reply that is otherwise fine
     sys.stdout.flush()
     sys.stdout.buffer.write(b"\xe9 " + json.dumps(reply).encode() + b"\n")

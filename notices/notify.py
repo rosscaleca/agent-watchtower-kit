@@ -389,11 +389,13 @@ def run(spec_path, seat, preview):
         try:
             raw, _ = proc.communicate(payload.encode("utf-8") if input_mode == "stdin" else b"",
                                       timeout=SEND_TIMEOUT)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as e:
+            # Kill and reap the command, but never read to EOF: a helper it started may still
+            # hold the pipe open, and reading would wait for that helper, past SEND_TIMEOUT.
             proc.kill()
-            raw, _ = proc.communicate()
+            proc.wait()
             return _not_verified("the send command timed out",
-                                 _msg_id((raw or b"").decode("utf-8", "replace")), tail)
+                                 _msg_id((e.stdout or b"").decode("utf-8", "replace")), tail)
         except OSError as e:
             proc.kill()
             return _not_verified("the send command could not run (%s)" % type(e).__name__, None, tail)
