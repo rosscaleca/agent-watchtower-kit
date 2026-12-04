@@ -141,7 +141,7 @@ class PhoneTests(unittest.TestCase):
     and parentheses between digits. Invented numbers only: 555-01xx, and the UK drama range."""
 
     FORMATTED = {"+1 555-010-0123": "0123", "(555) 010-0123": "0123", "+44 20 7946 0958": "0958",
-                 "555-010-0123": "0123", "+15550100123": "0123", "+1 (555) 010-0124": "0124",
+                 "555-010-0123": "0123", "+1 (555) 010-0124": "0124",
                  "+1 555 0100 123": "0123", "1-555-010-0199": "0199"}
 
     def test_formatted_numbers_are_masked_to_their_last_four_digits(self):
@@ -157,6 +157,36 @@ class PhoneTests(unittest.TestCase):
                 self.assertEqual(mask.leak_kinds("call %s now" % raw), ["phone number"])
                 self.assertEqual(mask.check_snapshot({"n": "call " + raw}), ["n: raw phone"])
                 self.assertEqual(mask.check_snapshot({"n": mask.mask_text("call " + raw)}), [])
+
+    # Controller ruling on F1: only a leading "+" or a separator makes a run a phone number, and
+    # masking never shows a digit that the long-number masker hid before phones were masked.
+    def test_unbroken_runs_stay_fully_masked_and_are_not_phones(self):
+        from notices import guard
+        for raw in ("555010012345", "5550100123", "555010012345678"):
+            with self.subTest(raw=raw):
+                self.assertEqual(mask.mask_text("acct %s ok" % raw), "acct [number] ok")
+                self.assertNotIn("phone number", mask.leak_kinds("acct %s ok" % raw))
+                self.assertIn("long number", guard.leak_findings("acct %s ok" % raw, {}))
+                self.assertNotIn("phone number", guard.leak_findings("acct %s ok" % raw, {}))
+                self.assertEqual(mask.check_snapshot({"a": "acct %s ok" % raw}), [])
+
+    def test_compact_and_partly_grouped_numbers_keep_no_digit_they_hid_before(self):
+        for raw, want in (("+15550100123", "+[number]"), ("(555) 0100123", "(555) [number]"),
+                          ("+1 555 0100123", "+1 555 [number]")):
+            with self.subTest(raw=raw):
+                self.assertEqual(mask.mask_text("call %s now" % raw), "call %s now" % want)
+        self.assertEqual(mask.leak_kinds("call +15550100123"), ["phone number"])
+
+    def test_no_masked_output_shows_a_digit_the_long_number_masker_hid(self):
+        from collections import Counter
+        corpus = list(self.FORMATTED) + list(self.NOT_PHONES) + [
+            "acct 555010012345", "+15550100123", "(555) 0100123", "+1 555 0100123", "id 12345 and 555 010 0123",
+            "555-010-0123, 555-010-0124 and +44 20 7946 0958", "pat@acme.example 203.0.113.9 5550100123"]
+        for s in corpus:
+            with self.subTest(s=s):
+                before = mask.mask_numbers(mask.mask_ip(mask.mask_email(s)))
+                shown = Counter(c for c in mask.mask_text(s) if c.isdigit())
+                self.assertFalse(shown - Counter(c for c in before if c.isdigit()), mask.mask_text(s))
 
     NOT_PHONES = (
         "9dfec736a1b2c3d4e5f60718293a4b5c6d7e8f90", "commit 1234567890abcdef", "abcdef1234567890",

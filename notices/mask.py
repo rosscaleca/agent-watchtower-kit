@@ -20,10 +20,12 @@ _V6_LEAK = re.compile(
 _SPLIT = re.compile(r'[\s,;:<>()"\[\]]+')
 _NUMBER = re.compile(r"\d+")
 # A phone number: 10 to 15 digits, an optional leading "+" (or "(" before the first digit), and
-# between digits only spaces, hyphens and parentheses, at most three in a row. Dots never separate,
-# so a version string, an IP or a dotted date is not one. The match is always a whole run of digits
-# and separators: it never starts or ends inside a longer run, and never touches a letter, an
-# underscore, a dotted number or a time ("10:00"), so "2026-12-04 10:00" is a date and a time.
+# between digits only spaces, hyphens and parentheses, at most three in a row; and it has the "+" or
+# at least one of those separators, so an unbroken run of digits (an account or card number, say)
+# is not a phone number: it stays with mask_numbers and the guard's long-number check. Dots never
+# separate, so a version string, an IP or a dotted date is not one. The match is always a whole run
+# of digits and separators: it never starts or ends inside a longer run, and never touches a letter,
+# an underscore, a dotted number or a time ("10:00"), so "2026-12-04 10:00" is a date and a time.
 _SEP = r"[ ()\-]"
 _PHONE = re.compile(
     r"(?:(?<![\w+])\+"                                   # a "+" starts a number of its own, or
@@ -33,6 +35,7 @@ _PHONE = re.compile(
     r"\d(?:" + _SEP + r"{0,3}\d)*"                       # digits, separators between them
     r"(?!\w|[.:]\d|" + _SEP + r"{1,3}\d)")               # and the run ends here
 _PHONE_DIGITS = (10, 15)
+_PHONE_GAP = re.compile(r"\d" + _SEP + r"+\d")
 
 
 def _valid(candidate: str):
@@ -144,14 +147,16 @@ def mask_numbers(s: str, min_digits: int = 5) -> str:
 
 
 def _is_phone(m) -> bool:
-    lo, hi = _PHONE_DIGITS
-    return lo <= sum(c.isdigit() for c in m.group()) <= hi
+    """10 to 15 digits, and a leading ``+`` or a separator between two digits."""
+    g, (lo, hi) = m.group(), _PHONE_DIGITS
+    return lo <= sum(c.isdigit() for c in g) <= hi and (g.startswith("+") or bool(_PHONE_GAP.search(g)))
 
 
 def mask_phones(s: str) -> str:
     """``+1 (555) 010-0123`` -> ``…0123``: a phone number keeps its last four digits, as the
     outbound guard shows one. A run of more than 15 digits is not a phone number (two numbers
-    separated by a space alone read as one such run), so ``mask_numbers`` is what is left for it."""
+    separated by a space alone read as one such run), and neither is an unbroken run with no
+    ``+``; ``mask_numbers`` is what is left for those."""
     def one(m):
         if not _is_phone(m):
             return m.group()
@@ -162,9 +167,11 @@ def mask_phones(s: str) -> str:
 
 
 def mask_text(s: str) -> str:
-    """Emails, then IPs, then phone numbers, then long numbers (the order matters: each of the
-    earlier ones holds digits)."""
-    return mask_numbers(mask_phones(mask_ip(mask_email(s))))
+    """Emails, then IPs, then long numbers, then phone numbers. Emails and IPs hold digits, so they
+    go first. Long numbers go before phone numbers so that a run of five or more digits is masked
+    whole, as it always was (``+15550100123`` -> ``+[number]``); phone masking then covers only
+    what that leaves showing, a number written in short groups (``555-010-0123`` -> ``…0123``)."""
+    return mask_phones(mask_numbers(mask_ip(mask_email(s))))
 
 
 def cut_device_name(s: str) -> str:
