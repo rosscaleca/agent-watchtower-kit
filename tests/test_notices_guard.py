@@ -184,6 +184,15 @@ class GuardTests(unittest.TestCase):
     def test_leak_clean_text(self):
         self.assertEqual(guard.leak_findings("Everything is fine, 12345 ok.", {}), [])
 
+    # F4: six digits, the usual length of a one-time code, is already a long number
+    def test_six_digit_code_is_a_long_number_and_five_is_not(self):
+        self.assertIn("long number", guard.leak_findings("your code is 482913", {}))
+        self.assertNotIn("long number", guard.leak_findings("your code is 48291", {}))
+
+    # F5: an address with a quoted local part is still an address
+    def test_quoted_local_part_is_an_email_address(self):
+        self.assertIn("email address", guard.leak_findings('write to "pat lee"@acme.example', {}))
+
     def test_config_patterns_and_words(self):
         s = {"leak_patterns": [r"SECRET-\d+"], "leak_words": ["seat"]}
         self.assertTrue(guard.leak_findings("SECRET-9", s))
@@ -299,6 +308,21 @@ class GuardTests(unittest.TestCase):
             guard.load_recipients(make_seat(raw="[]"))
         with self.assertRaises(ValueError):
             guard.load_recipients(make_seat(raw='{"owner": "owner@example.com"}'))
+
+    # NIO-2: a misspelt known key would silently drop what it carries (the owner's copy, say)
+    def test_misspelt_known_key_refused(self):
+        for key, known in (("always_CC", "always_cc"), ("alwayscc", "always_cc"), ("Always-Cc", "always_cc"),
+                           ("always cc", "always_cc"), ("Owner", "owner"), ("client_senders_File",
+                                                                             "client_senders_file")):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError) as cm:
+                    guard.load_recipients(make_seat({"owner": ["owner@example.com"], key: "owner@example.com"},
+                                                    senders=None))
+                self.assertIn(repr(key), str(cm.exception))
+                self.assertIn(repr(known), str(cm.exception))
+        # Unrelated keys are still ignored.
+        rec = guard.load_recipients(make_seat({"owner": ["owner@example.com"], "notes": "x"}, senders=None))
+        self.assertEqual(rec["owner"], ["owner@example.com"])
 
     def test_load_recipients_normalizes_and_dedupes(self):
         rec = guard.load_recipients(make_seat({

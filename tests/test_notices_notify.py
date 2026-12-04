@@ -390,7 +390,88 @@ class Refusals(NotifyCase):
         self.assertEqual(rc, 0, o)
 
 
+class SpecShape(NotifyCase):
+    # NIO-5: a malformed sub-field is a refusal (exit 2), never a traceback
+    def test_malformed_sub_fields_refused(self):
+        bad = [("sections", [{"heading": "H", "bullets": 5}]), ("sections", [{"heading": "H", "table": "x"}]),
+               ("sections", [{"heading": "H", "table": {"rows": [5]}}]),
+               ("sections", [{"heading": "H", "table": {"nowrap": [[0]]}}]),
+               ("findings", [{"severity": "Low", "title": "t", "detail": 5}])]
+        for k, v in bad:
+            for extra in ((), ("--preview", os.path.join(self.seat, "p.html"))):
+                with self.subTest(field=k, value=v, preview=bool(extra)):
+                    rc, o = self.run_notify(self.spec(**{k: v}), *extra)
+                    self.assertEqual(rc, 2, o)
+                    self.assertTrue(o.startswith("refused: spec "), o)
+        self.assertEqual(self.call_count(), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "reports", "mail.tsv")))
+
+    def test_preview_with_a_lone_surrogate_writes(self):
+        out = os.path.join(self.seat, "p.html")
+        rc, o = self.run_notify(self.spec(intro="a \ud800 b"), "--preview", out)
+        self.assertEqual(rc, 0, o)
+        self.assertTrue(o.startswith("preview: "), o)
+        with open(out, encoding="utf-8") as f:
+            self.assertIn("\\ud800", f.read())
+
+    # NIO-7: a preview never writes over the seat's config or its log
+    def test_preview_refuses_the_seats_context_and_log(self):
+        self.run_notify(self.spec(client_id="id-sent"))
+        ctx = os.path.join(self.seat, "context")
+        os.symlink(os.path.join(ctx, "notices.json"), os.path.join(self.seat, "link.html"))
+        targets = [os.path.join(ctx, "recipients.json"), os.path.join(ctx, "notices.json"),
+                   os.path.join(ctx, "new.html"), os.path.join(ctx, "sub", "..", "notices.json"),
+                   os.path.join(self.seat, "link.html"), os.path.join(self.seat, "reports", "mail.tsv")]
+        before = {}
+        for t in targets:
+            if os.path.exists(t):
+                with open(t, "rb") as f:
+                    before[t] = f.read()
+        for t in targets:
+            with self.subTest(target=t):
+                rc, o = self.run_notify(self.spec(), "--preview", t)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+        for t, data in before.items():
+            with open(t, "rb") as f:
+                self.assertEqual(f.read(), data, t)
+        self.assertFalse(os.path.exists(os.path.join(ctx, "new.html")))
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
+        self.assertEqual(rc, 0, o)
+
+
 class Failures(NotifyCase):
+    # NIO-6: a send command that cannot start sent nothing, so its pending row is closed
+    def test_send_command_that_cannot_start_closes_its_pending_row(self):
+        self.cfg["send_command"] = [os.path.join(self.seat, "bin", "no-such-cli")]
+        self.save_cfg()
+        rc, o = self.run_notify(self.spec())
+        self.assertEqual(rc, 2, o)
+        self.assertIn("could not start", o)
+        self.assertIn("nothing was sent", o)
+        self.assertEqual([r[1] for r in self.log_rows()[1:]], ["pending", "unsent"])
+        self.cfg["send_command"] = [sys.executable, "-I", FAKE]
+        self.save_cfg()
+        rc, o = self.run_notify(self.spec())
+        self.assertEqual(rc, 0, o)
+        self.assertIn("sent+verified", o)
+        self.assertEqual(self.call_count(), 1)
+        self.assertEqual([r[1] for r in self.log_rows()[1:]], ["pending", "unsent", "pending", "sent"])
+
+    def test_unsent_row_clears_only_its_own_pending(self):
+        os.makedirs(os.path.join(self.seat, "reports"))
+        with open(os.path.join(self.seat, "reports", "mail.tsv"), "w") as f:
+            f.write("\t".join(HEADER) + "\n")
+            for state, cid in (("pending", "id-1"), ("unsent", "id-1"), ("pending", "id-1"),
+                               ("pending", "id-2"), ("unsent", "id-3")):
+                f.write("\t".join(["2026-12-03T10:00:00Z", state, "findings", "owner", cid, "", "x", "s"]) + "\n")
+        rc, o = self.run_notify(self.spec(client_id="id-1"))
+        self.assertEqual(rc, 3, o)
+        self.assertIn("pending since", o)
+        rc, o = self.run_notify(self.spec(client_id="id-2"))
+        self.assertEqual(rc, 3, o)
+        self.assertEqual(self.call_count(), 0)
+
     def test_status_not_sent_exit_3_names_id(self):
         os.environ["FAKE_SEND_MODE"] = "status-failed"
         rc, o = self.run_notify(self.spec())

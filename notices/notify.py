@@ -3,8 +3,8 @@
 
     python3 -I notices/notify.py <spec.json> --seat <seat dir> [--preview <out.html>]
 
-Exit 0 sent, previewed or already sent; 2 refused; 3 send failed or not verified. Output is only the
-status lines; the body is never printed. Stdlib only.
+Exit 0 sent, previewed or already sent; 2 refused, nothing sent; 3 send failed or not verified, or
+verified but not logged. Output is only the status lines; the body is never printed. Stdlib only.
 """
 import argparse
 import unicodedata
@@ -167,6 +167,8 @@ def _scan_log(log_path, client_id):
             sent = cols[5]
         elif cols[1] == "pending" and pending is None:
             pending = cols[0]
+        elif cols[1] == "unsent":     # the send command never started, so that attempt sent nothing
+            pending = None
     return sent, pending
 
 
@@ -265,8 +267,12 @@ def run(spec_path, seat, preview):
             _refuse("notices.json has no ack_text")
         render_spec = {"subject": spec["subject"], "kind": "ack", "intro": ack}
 
-    text_body = render.render_text(render_spec, style)
-    html_body = render.render_html(render_spec, style)
+    try:
+        text_body = render.render_text(render_spec, style)
+        html_body = render.render_html(render_spec, style)
+    except (TypeError, AttributeError, ValueError, KeyError) as e:
+        _refuse("spec could not be rendered (%s): a field inside findings or sections has the wrong "
+                "shape (docs/notices.md, the spec)" % type(e).__name__)
     check = guard.check_send(recipients, settings, to, cc, kind,      # 3
                              leak_text(spec["subject"], text_body, html_body), spec.get("approved"))
     if not check.ok:
@@ -283,10 +289,14 @@ def run(spec_path, seat, preview):
         _refuse("an ack to a correspondent must have the subject %r exactly" % (prefix + ACK_SUBJECT))
 
     if preview:                                                      # 7
-        with open(preview, "w", encoding="utf-8") as f:
+        if _inside(os.path.join(seat, "context"), preview) or \
+                os.path.realpath(preview) == os.path.realpath(log_path):
+            _refuse("--preview must not write inside the seat's context/ directory or over its log")
+        with open(preview, "w", encoding="utf-8", errors="backslashreplace") as f:
             f.write(html_body)
         print("preview: %s (%d bytes html, %d bytes text)"
-              % (preview, len(html_body.encode("utf-8")), len(text_body.encode("utf-8"))))
+              % (preview, len(html_body.encode("utf-8", "backslashreplace")),
+                 len(text_body.encode("utf-8", "backslashreplace"))))
         return 0
 
     sent_id, pending = _scan_log(log_path, spec["client_id"])        # 8
@@ -317,20 +327,35 @@ def run(spec_path, seat, preview):
     except Exception as e:
         _refuse("could not write the pending log row (%s); nothing was sent" % type(e).__name__)
     payload = json.dumps(args)
+    cmd = argv if input_mode == "stdin" else argv + [payload]
     try:                                                             # 9
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, cwd=seat)
+    except (OSError, ValueError) as e:
+        # Popen raises before the command runs, so nothing was sent: close the pending row.
+        why = "the send command could not start (%s), so nothing was sent" % type(e).__name__
+        try:
+            _append_log(log_path, [_now(), "unsent", kind, check.audience, spec["client_id"], "",
+                                   ",".join(check.to), spec["subject"]])
+        except Exception as e2:
+            _refuse("%s, but its pending log row could not be closed (%s): remove it, fix "
+                    "send_command, then run again" % (why, type(e2).__name__))
+        _refuse("%s; its pending log row is closed as unsent. Fix send_command, then run again" % why)
+    with proc:
         # Bytes, not text: the reply is decoded below, so a byte that is not UTF-8 is "not
         # verified" (exit 3) rather than an exception after the mail may have gone.
-        if input_mode == "stdin":
-            proc = subprocess.run(argv, input=payload.encode("utf-8"), capture_output=True,
-                                  timeout=SEND_TIMEOUT, cwd=seat)
-        else:
-            proc = subprocess.run(argv + [payload], capture_output=True, timeout=SEND_TIMEOUT, cwd=seat)
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        return _not_verified("the send command timed out", _msg_id(out), tail)
-    except OSError as e:
-        return _not_verified("the send command could not run (%s)" % type(e).__name__, None, tail)
-    raw = proc.stdout or b""
+        try:
+            raw, _ = proc.communicate(payload.encode("utf-8") if input_mode == "stdin" else b"",
+                                      timeout=SEND_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raw, _ = proc.communicate()
+            return _not_verified("the send command timed out",
+                                 _msg_id((raw or b"").decode("utf-8", "replace")), tail)
+        except OSError as e:
+            proc.kill()
+            return _not_verified("the send command could not run (%s)" % type(e).__name__, None, tail)
+    raw = raw or b""
     if proc.returncode != 0:
         return _not_verified("the send command exited %d" % proc.returncode,
                              _msg_id(raw.decode("utf-8", "replace")), tail)

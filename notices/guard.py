@@ -32,6 +32,9 @@ _NEEDS_APPROVAL = {"correspondent": {"reply"}, "client": {"reply"}}
 # recipients.json key -> audience. Order is the order audiences are reported in.
 _LIST_KEYS = (("owner", "owner"), ("owner_other", "owner"), ("correspondents", "correspondent"),
               ("clients", "client"), ("agents", "agent"))
+# Every key load_recipients reads, by its spelling with case and separators dropped.
+_KNOWN_KEYS = {re.sub(r"[^a-z0-9]", "", k): k for k in [key for key, _ in _LIST_KEYS]
+               + ["always_cc", "client_senders_file"]}
 
 _DEFAULT_PATTERNS = (
     (re.compile(r"\b\d{6,}\b"), "long number"),
@@ -150,6 +153,13 @@ def load_recipients(seat_dir: str) -> dict:
         raise ValueError("recipients.json is missing or unreadable (%s)" % type(e).__name__)
     if not isinstance(raw, dict):
         raise ValueError("recipients.json must be a JSON object")
+    # Unknown keys are ignored (a retired one, say), but a near-miss of a known key is refused:
+    # "always_CC" read as no always_cc would quietly drop the owner's copy of every send.
+    for k in raw:
+        known = _KNOWN_KEYS.get(re.sub(r"[^a-z0-9]", "", str(k).lower()))
+        if known and k != known:
+            raise ValueError("recipients.json: key %s looks like a misspelling of %r; fix it"
+                             % (repr(k)[:60], known))
     rec = {}
     for key, _ in _LIST_KEYS:
         v = raw.get(key, [])

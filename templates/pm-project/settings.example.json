@@ -5,10 +5,14 @@
       "Bash(*mail_cli.py reply_to_message*)",
       "Bash(*mail_cli.py forward_message*)",
       "Bash(*mail_cli.py send_draft*)",
+      "Bash(*mail_cli.py update_routing*)",
+      "Bash(*mail_cli.py set_forwarding*)",
       "Bash(*inbox_cli.py send_message*)",
       "Bash(*inbox_cli.py reply_to_message*)",
       "Bash(*inbox_cli.py forward_message*)",
       "Bash(*inbox_cli.py send_draft*)",
+      "Bash(*inbox_cli.py update_routing*)",
+      "Bash(*inbox_cli.py set_forwarding*)",
       "Edit(/context/recipients.json)",
       "Edit(/context/notices.json)"
     ]

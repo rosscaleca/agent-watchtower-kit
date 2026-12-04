@@ -62,9 +62,11 @@ the quiet day was real (counts + ids, watchers-dark windows included).
 - Mail, sending: ONLY through `notices/notify.py`
   (`python3 -I ~/Development/Agent-Watchtower/notices/notify.py <spec> --seat .`),
   which runs this seat's wrapper `bin/mail_cli.py` itself. Never call the
-  inbox CLI's or the wrapper's send, reply, forward or draft verbs directly:
-  a reply or forward takes its recipients from the thread, a draft-send
-  sends what the guard never saw, and `.claude/settings.json` denies them.
+  inbox CLI's or the wrapper's send, reply, forward, draft or routing verbs
+  directly: a reply or forward takes its recipients from the thread, a
+  draft-send sends what the guard never saw, a routing or forwarding change
+  sends future mail where nobody chose, and `.claude/settings.json` denies
+  them.
   Outbound to the client beyond `client-intake`'s ack and clarifying
   question (both `kind` `ack`): draft → show {{OPERATOR}} → send on their
   word, with `approved` recording it.

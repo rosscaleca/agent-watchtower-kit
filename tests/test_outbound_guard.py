@@ -282,7 +282,11 @@ class TestGuard(Base):
 
     def test_too_long_denied(self):
         self.assertIsNone(self.decide(self.event(to=NUM, text="x" * 160)))
-        self.assertIn("160", self.decide(self.event(to=NUM, text="x" * 161)))
+        reason = self.decide(self.event(to=NUM, text="x" * 161))
+        self.assertIn("160", reason)
+        # OG-8: the limit is in characters; nothing here promises a single SMS segment
+        self.assertNotIn("one segment", reason)
+        self.assertIn("characters, not SMS segments", reason)
         self.policy(sms={"enabled": True, "numbers": [NUM], "default_country_code": "1", "max_chars": 10})
         self.assertIsNotNone(self.decide(self.event(to=NUM, text="x" * 11)))
 

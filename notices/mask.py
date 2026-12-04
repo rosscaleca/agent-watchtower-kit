@@ -10,6 +10,11 @@ import re
 _NOT_ADDR = r'\s@"<>(),;:'
 _EMAIL = re.compile(
     r'(?<![^%s])[^%s]+@(?:[^%s.]+\.)+[^%s.]+' % ((_NOT_ADDR,) * 4))
+# A quoted local part ("pat lee"@acme.example) is legal, if rare; the class above stops at '"'.
+_QUOTED_EMAIL = re.compile(r'"([^"\r\n]{1,64})"@((?:[^%s.]+\.)+[^%s.]+)' % ((_NOT_ADDR,) * 2))
+# The user name and password in a URL (https://user:pw@host/); masked whole, never one part of it.
+_URL_USERINFO = re.compile(r"(?<=://)[^/?#\s@]+@")
+_URL_USERINFO_LEAK = re.compile(r"://(?!\[credentials\]@)[^/?#\s@]+@")
 # The lookbehind and lookahead keep a version string such as 10.0.1.2.3 from reading as an IP.
 _IPV4 = re.compile(r"(?<!\w)(?<!\d\.)\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d)(?![A-Za-z_])")
 _IPV4_BROAD = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
@@ -120,11 +125,18 @@ def find_emails(s: str) -> list:
 
 
 def mask_email(s: str) -> str:
-    """``pat@acme.example`` -> ``p***@acme.example``."""
+    """``pat@acme.example`` -> ``p***@acme.example``; a quoted local part too
+    (``"pat lee"@acme.example`` -> ``p***@acme.example``)."""
     def one(m):
         local, at, rest = m.group().partition("@")
         return m.group() if _is_masked_local(local) else local[0] + "***" + at + rest
+    s = _QUOTED_EMAIL.sub(lambda m: m.group(1)[0] + "***@" + m.group(2), s)
     return _EMAIL.sub(one, s)
+
+
+def mask_url_credentials(s: str) -> str:
+    """``https://pat:pw@host.example/`` -> ``https://[credentials]@host.example/``."""
+    return _URL_USERINFO.sub("[credentials]@", s)
 
 
 def mask_ip(s: str) -> str:
@@ -167,11 +179,13 @@ def mask_phones(s: str) -> str:
 
 
 def mask_text(s: str) -> str:
-    """Emails, then IPs, then long numbers, then phone numbers. Emails and IPs hold digits, so they
-    go first. Long numbers go before phone numbers so that a run of five or more digits is masked
-    whole, as it always was (``+15550100123`` -> ``+[number]``); phone masking then covers only
-    what that leaves showing, a number written in short groups (``555-010-0123`` -> ``…0123``)."""
-    return mask_phones(mask_numbers(mask_ip(mask_email(s))))
+    """Emails, then IPs, then credentials in URLs, then long numbers, then phone numbers. Emails
+    and IPs hold digits, so they go first; credentials after IPs, so that a masked IP never reads
+    as the start of a URL. Long numbers go before phone numbers so that a run of five or more
+    digits is masked whole, as it always was (``+15550100123`` -> ``+[number]``); phone masking
+    then covers only what that leaves showing, a number written in short groups
+    (``555-010-0123`` -> ``…0123``)."""
+    return mask_phones(mask_numbers(mask_url_credentials(mask_ip(mask_email(s)))))
 
 
 def cut_device_name(s: str) -> str:
@@ -197,7 +211,11 @@ def _leaks(text: str) -> list:
             kind = "raw phone" if _is_phone(m) else "raw number"
             if kind not in kinds:
                 kinds.append(kind)
-    for part in _SPLIT.split(text):
+    if _URL_USERINFO_LEAK.search(text):
+        kinds.append("raw credentials")
+    if _QUOTED_EMAIL.search(text):
+        kinds.append("raw email")
+    for part in _SPLIT.split(text) if "raw email" not in kinds else ():
         segs = part.split("@")
         for k in range(1, len(segs)):
             local, rest = segs[k - 1], segs[k]
@@ -211,10 +229,11 @@ def _leaks(text: str) -> list:
 
 def leak_kinds(text: str) -> list:
     """Distinct kinds of leak the broad detector finds in ``text`` ("IP address", "phone number",
-    "email address"), never the matched values. Fail-closed: any IP or email shape counts, valid or
-    not."""
+    "long number", "credentials in a URL", "email address"), never the matched values.
+    Fail-closed: any IP or email shape counts, valid or not, and any run of 10 to 15 digits."""
     names = {"raw IP": "IP address", "raw phone": "phone number",
-             "raw number": "long number", "raw email": "email address"}
+             "raw number": "long number", "raw credentials": "credentials in a URL",
+             "raw email": "email address"}
     return [names[k] for k in _leaks(text)]
 
 

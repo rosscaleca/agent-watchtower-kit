@@ -136,6 +136,29 @@ class MaskTests(unittest.TestCase):
         self.assertTrue(mask.check_snapshot({"a": "p***@y.example,pat@acme.example"}))
 
 
+class AddressShapeTests(unittest.TestCase):
+    # F5: a quoted local part is legal, and the masker and the detector both see it
+    def test_quoted_local_part(self):
+        s = 'mail "pat lee"@acme.example now'
+        self.assertEqual(mask.mask_email(s), "mail p***@acme.example now")
+        self.assertEqual(mask.leak_kinds(s), ["email address"])
+        self.assertEqual(mask.check_snapshot({"e": '"pat lee"@acme.example'}), ["e: raw email"])
+        self.assertEqual(mask.check_snapshot({"e": mask.mask_text(s)}), [])
+        self.assertEqual(mask.leak_kinds('he said "hi" and left'), [])
+
+    # F6: credentials in a URL are masked whole, user name included
+    def test_credentials_in_a_url(self):
+        s = "see https://pat.lee:s3cret@host.example/x now"
+        self.assertEqual(mask.mask_text(s), "see https://[credentials]@host.example/x now")
+        self.assertEqual(mask.check_snapshot({"u": mask.mask_text(s)}), [])
+        self.assertIn("u: raw credentials", mask.check_snapshot({"u": s}))
+        # The form an earlier masker left behind still shows the user name, and is caught.
+        self.assertEqual(mask.check_snapshot({"u": "https://pat.lee:s***@host.example/x"}),
+                         ["u: raw credentials"])
+        self.assertEqual(mask.leak_kinds("https://pat.lee:s***@host.example/x"), ["credentials in a URL"])
+        self.assertEqual(mask.leak_kinds("https://host.example/a@b"), [])
+
+
 class PhoneTests(unittest.TestCase):
     """F1: a phone number is 10 to 15 digits, an optional leading ``+``, and only spaces, hyphens
     and parentheses between digits. Invented numbers only: 555-01xx, and the UK drama range."""

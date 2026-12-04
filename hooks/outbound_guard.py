@@ -20,12 +20,13 @@ numbers, the owner addresses, the caps) is in the HOST config, never in files th
 can edit, and the hook reads nothing from the seat's ``context/``. It also refuses (denies
 send-shaped tools) when the host config sits inside any configured seat root or is writable by
 group or others. That is a tripwire, not a wall: it stops a confused or injected agent, and makes a
-deliberate bypass a visible edit. To raise the bar, the CONFIG file and its directory must not be
-writable by the agent's OS user (owned by another user, say). The state directory must stay
+deliberate bypass a visible edit. To raise the bar, make the CONFIG file and its directory
+unwritable by the agent's OS user (owned by another user, say). The state directory must stay
 writable: the hook runs as that same user, and denies every text when it cannot record one.
 Claude Code permission deny rules are a second layer, not a wall: ``Edit(~/.config/...)`` or
 ``Edit(//abs/path)`` (an Edit rule covers the Write tool too; a ``Write(path)`` rule never matches,
-and a single-slash ``Edit(/abs/path)`` is anchored at the project and protects nothing).
+and a single-slash ``Edit(/abs/path)`` is anchored at the settings file's own location, which
+for ``~/.claude/settings.json`` is ``~/.claude/``, so it protects nothing).
 
 Host config (``--config``, an absolute path; JSON)::
 
@@ -47,8 +48,10 @@ there is no seat, so a tool with a send rule is denied. Rules:
 
 * always denied, config or not, and whatever ``allow`` says: campaign, bulk, broadcast and
   subscribe tools. The built-in lists match the tool part of an ``mcp__<server>__<tool>`` name
-  (everything after the server, so ``send__now`` counts) lowercased with ``_`` and ``-`` removed,
-  so ``BulkSend`` and ``send-campaign`` are caught and the server name is ignored;
+  (everything after the first ``__`` past ``mcp__``, so ``send__now`` counts) lowercased with
+  ``_`` and ``-`` removed, so ``BulkSend`` and ``send-campaign`` are caught whatever the server is
+  called. A server name that itself holds ``__`` has its tail judged as tool name too: that
+  over-denies (``mcp__acme__bulk__list`` is refused), never under-denies;
 * a send-shaped tool (``send``, ``sms``, ``textmessage``, ``reply``, ``forward``, ``routing``) with
   no send rule is denied, unless ``allow`` names it exactly. The substring heuristic has false
   positives (``get_sender_profile``); ``allow`` is the escape hatch for a read tool;
@@ -56,7 +59,8 @@ there is no seat, so a tool with a send rule is denied. Rules:
   ``allowed_fields`` is denied, so a ``cc`` cannot ride along unchecked. A recipient object may
   carry ``number``, ``phone``, ``address``, ``email`` and a string ``name``, nothing else;
 * SMS: ``sms.enabled`` must be true; every recipient must be in ``sms.numbers`` (any common
-  spelling); every present text field fits ``max_chars`` (160); and no more than ``per_hour``
+  spelling); every present text field fits ``max_chars`` (160 characters: code points, not SMS
+  segments, so one emoji or curly quote can still split a text); and no more than ``per_hour``
   (3) and ``per_day`` (10) texts go per seat. Every recipient entry in a call is one text,
   repeats included, and a call that would take a cap past its limit is denied whole. A recipient
   object with several recipient keys must agree on one recipient;
@@ -97,7 +101,8 @@ except BaseException as _exc:  # noqa: B902
     def normalize_address(s):   # never reached: main denies first
         return None
 
-# Matched against the normalized tool part (lowercase, no "_" or "-"), never the server name.
+# Matched against the normalized tool part (lowercase, no "_" or "-"): everything after the first
+# "__" past "mcp__", so a server name holding "__" over-denies, in the fail-closed direction.
 ALWAYS_DENIED = ["*campaign*", "*bulk*", "*broadcast*", "*subscribe*"]
 FAIL_CLOSED = ALWAYS_DENIED + ["*send*", "*sms*", "*textmessage*", "*reply*", "*forward*", "*routing*"]
 DEFAULT_STATE_DIR = os.path.join("~", ".local", "state", "watchtower", "outbound")
@@ -360,7 +365,8 @@ def _check_sms(rule, tool_input, seat, policy, state_dir, now):
     limit = sms.get("max_chars", DEFAULT_MAX_CHARS)
     for t in texts:
         if len(t) > limit:
-            raise Deny("text is %d characters; the limit is %d (one segment)" % (len(t), limit))
+            raise Deny("text is %d characters; the limit is %d (the hook counts characters, not SMS "
+                       "segments)" % (len(t), limit))
     path = os.path.join(os.path.expanduser(state_dir),
                         hashlib.sha1(seat.encode("utf-8")).hexdigest()[:12] + ".json")
     t = now.timestamp()
