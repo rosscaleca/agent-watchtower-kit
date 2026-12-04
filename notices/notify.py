@@ -8,6 +8,7 @@ Exit 0 sent, previewed or already sent; 2 refused, nothing sent; 3 send failed o
 verified but not logged. Output is only the status lines; the body is never printed. Stdlib only.
 """
 import argparse
+import errno
 import unicodedata
 from html.parser import HTMLParser
 import json
@@ -95,8 +96,43 @@ def _under(path, base):
 
 
 def _home():
-    """The user's home from the password database: unlike ``$HOME``, the caller cannot set it."""
+    """The user's home from the password database: unlike ``$HOME``, the caller cannot set it.
+    Raises KeyError when the user has no entry there."""
     return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _within(path, base):
+    """Whether ``path`` is ``base`` or lies inside it, judged by file identity (device and inode) of
+    each existing ancestor, so neither another spelling on a case-insensitive disk nor a symlink
+    can hide it. A ``base`` that does not exist holds nothing."""
+    try:
+        b = os.stat(base)
+    except OSError:
+        return False
+    for p in {os.path.abspath(path), os.path.realpath(path)}:
+        while True:
+            try:
+                st = os.stat(p)
+                if (st.st_dev, st.st_ino) == (b.st_dev, b.st_ino):
+                    return True
+            except OSError:
+                pass
+            up = os.path.dirname(p)
+            if up == p:
+                break
+            p = up
+    return False
+
+
+def _same_file(a, b):
+    """Whether ``a`` and ``b`` name one file: by identity when both exist, else by realpath,
+    case-folded on macOS, whose disks are usually case-insensitive."""
+    if os.path.exists(a) and os.path.exists(b):
+        return os.path.samefile(a, b)
+    ra, rb = os.path.realpath(a), os.path.realpath(b)
+    if sys.platform == "darwin":
+        ra, rb = ra.casefold(), rb.casefold()
+    return ra == rb
 
 
 def preview_problem(seat, preview, log_path):
@@ -109,11 +145,15 @@ def preview_problem(seat, preview, log_path):
              % tempfile.gettempdir())
     if os.path.islink(preview):
         return "the path is a symlink; write the preview to %s" % where
+    try:
+        home = _home()
+    except KeyError:
+        return "the home directory cannot be read from the password database, so no place is safe"
     allowed = []
-    tmp, home = os.path.realpath(tempfile.gettempdir()), _home()
-    # gettempdir() follows $TMPDIR, which the caller sets: a "temp" dir that is / or the home
-    # directory (~/.claude, say) or inside it is no temp dir.
-    if tmp != os.sep and tmp != home and not _under(tmp, home):
+    tmp = os.path.realpath(tempfile.gettempdir())
+    # gettempdir() follows $TMPDIR, which the caller sets: a "temp" dir inside the home directory
+    # (~/.claude, say), or one that holds it (/, /Users), is no temp dir.
+    if not _within(tmp, home) and not _within(home, tmp):
         allowed.append(tmp)
     reports = os.path.join(seat, "reports")
     if os.path.isdir(reports) and not os.path.islink(reports):
@@ -124,7 +164,7 @@ def preview_problem(seat, preview, log_path):
         return "its directory does not exist; write the preview to %s" % where
     if not any(_under(target, d) and (parent == d or _under(parent, d)) for d in allowed):
         return "a preview may go only in %s" % where
-    if _inside(os.path.join(seat, "context"), target) or target == os.path.realpath(log_path):
+    if _within(target, os.path.join(seat, "context")) or _same_file(preview, log_path):
         return "never inside the seat's context/ or on its log; use %s" % where
     return None
 
@@ -200,18 +240,20 @@ def _scan_log(log_path, client_id):
         return None, None
     if lines[0].split("\t") != LOG_HEADER:
         _refuse("log has a different format; migrate it or set `log`")
-    sent = pending = None
+    sent, pending = None, []
     for line in lines[1:]:
         cols = line.split("\t")
         if len(cols) < 6 or cols[4] != client_id:
             continue
         if cols[1] == "sent":
             sent = cols[5]
-        elif cols[1] == "pending" and pending is None:
-            pending = cols[0]
-        elif cols[1] == "unsent":     # the send command never started, so that attempt sent nothing
-            pending = None
-    return sent, pending
+        elif cols[1] == "pending":
+            pending.append(cols[0])
+        elif cols[1] == "unsent" and pending:
+            # The send command never started, so that attempt sent nothing. An unsent row is
+            # written right after its own pending row and closes that one, never any other.
+            pending.pop()
+    return sent, (pending[0] if pending else None)
 
 
 def _append_log(log_path, row):
@@ -376,13 +418,17 @@ def run(spec_path, seat, preview):
     except (OSError, ValueError) as e:
         # Popen raises before the command runs, so nothing was sent: close the pending row.
         why = "the send command could not start (%s), so nothing was sent" % type(e).__name__
+        fix = "fix send_command"
+        if isinstance(e, OSError) and e.errno == errno.E2BIG:
+            fix = 'the payload is too large for one argument: set send_input to "stdin" in notices.json'
         try:
             _append_log(log_path, [_now(), "unsent", kind, check.audience, spec["client_id"], "",
                                    ",".join(check.to), spec["subject"]])
         except Exception as e2:
-            _refuse("%s, but its pending log row could not be closed (%s): remove it, fix "
-                    "send_command, then run again" % (why, type(e2).__name__))
-        _refuse("%s; its pending log row is closed as unsent. Fix send_command, then run again" % why)
+            _refuse("%s, but its pending log row could not be closed (%s): remove it; %s, then run "
+                    "again" % (why, type(e2).__name__, fix))
+        _refuse("%s; its pending log row is closed as unsent. %s, then run again"
+                % (why, fix[0].upper() + fix[1:]))
     with proc:
         # Bytes, not text: the reply is decoded below, so a byte that is not UTF-8 is "not
         # verified" (exit 3) rather than an exception after the mail may have gone.

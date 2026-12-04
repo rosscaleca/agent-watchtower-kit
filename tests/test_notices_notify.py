@@ -482,6 +482,73 @@ class SpecShape(NotifyCase):
                 rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
                 self.assertEqual(rc, 0, o)
 
+    def case_variant(self, path):
+        """``path`` with its letters' case swapped, when this disk finds it the same; else skip."""
+        variant = path.swapcase()
+        if variant == path or not os.path.exists(variant):
+            self.skipTest("this disk is case-sensitive")
+        return variant
+
+    def test_preview_never_overwrites_the_log_by_another_name(self):
+        self.run_notify(self.spec(client_id="id-sent"))
+        log = os.path.join(self.seat, "reports", "mail.tsv")
+        with open(log, "rb") as f:
+            before = f.read()
+        os.link(log, os.path.join(self.seat, "reports", "hard.tsv"))
+        targets = [os.path.join(self.seat, "reports", "hard.tsv")]
+        if sys.platform == "darwin" or os.path.exists(os.path.join(self.seat, "reports", "MAIL.tsv")):
+            targets.append(os.path.join(self.seat, "reports", "MAIL.tsv"))
+        for out in targets:
+            with self.subTest(out=out):
+                rc, o = self.run_notify(self.spec(), "--preview", out)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+        with open(log, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_preview_never_writes_into_context_by_another_spelling(self):
+        ctx = os.path.join(self.seat, "CONTEXT")
+        if not os.path.isdir(ctx):
+            self.skipTest("this disk is case-sensitive")
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(ctx, "x.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview"), o)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "context", "x.html")))
+
+    def test_a_temp_dir_spelt_as_the_home_directory_is_no_temp_dir(self):
+        from unittest import mock
+        tmp = os.path.realpath(tempfile.gettempdir())
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        # The home directory, spelt in another case: the same directory on this disk.
+        with mock.patch.object(notify, "_home", return_value=self.case_variant(tmp)):
+            rc, o = self.run_notify(self.spec(), "--preview", os.path.join(other, "p.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertFalse(os.path.exists(os.path.join(other, "p.html")))
+
+    def test_a_temp_dir_that_holds_the_home_directory_is_no_temp_dir(self):
+        # TMPDIR=/Users, say, would put all of ~/.claude inside the "temp" directory.
+        from unittest import mock
+        tmp = os.path.realpath(tempfile.gettempdir())
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        home = os.path.join(other, "home")
+        os.makedirs(home)
+        with mock.patch.object(notify, "_home", return_value=home), \
+                mock.patch.object(notify.tempfile, "gettempdir", return_value=other):
+            rc, o = self.run_notify(self.spec(), "--preview", os.path.join(other, "p.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertFalse(os.path.exists(os.path.join(other, "p.html")))
+        self.assertTrue(tmp)
+
+    def test_no_password_entry_refuses_the_preview(self):
+        from unittest import mock
+        with mock.patch.object(notify.pwd, "getpwuid", side_effect=KeyError("no such uid")):
+            rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "p.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview"), o)
+        self.assertIn("password database", o)
+
     def test_preview_into_reports_before_it_exists_is_refused(self):
         rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
         self.assertEqual(rc, 2, o)
@@ -528,6 +595,31 @@ class Failures(NotifyCase):
         self.assertIn("sent+verified", o)
         self.assertEqual(self.call_count(), 1)
         self.assertEqual([r[1] for r in self.log_rows()[1:]], ["pending", "unsent", "pending", "sent"])
+
+    def test_one_unsent_row_closes_one_pending_row(self):
+        os.makedirs(os.path.join(self.seat, "reports"))
+        with open(os.path.join(self.seat, "reports", "mail.tsv"), "w") as f:
+            f.write("\t".join(HEADER) + "\n")
+            for state in ("pending", "pending", "unsent"):
+                f.write("\t".join(["2026-12-03T10:00:00Z", state, "findings", "owner", "id-1", "", "x",
+                                   "s"]) + "\n")
+        rc, o = self.run_notify(self.spec(client_id="id-1"))
+        self.assertEqual(rc, 3, o)
+        self.assertIn("pending since", o)
+        self.assertEqual(self.call_count(), 0)
+
+    def test_an_argument_too_long_for_argv_says_to_use_stdin(self):
+        import errno
+        from unittest import mock
+        self.cfg["send_input"] = "argv"
+        self.save_cfg()
+        with mock.patch.object(notify.subprocess, "Popen",
+                               side_effect=OSError(errno.E2BIG, "Argument list too long")):
+            rc, o = self.run_notify(self.spec())
+        self.assertEqual(rc, 2, o)
+        self.assertIn("nothing was sent", o)
+        self.assertIn('send_input to "stdin"', o)
+        self.assertEqual([r[1] for r in self.log_rows()[1:]], ["pending", "unsent"])
 
     def test_unsent_row_clears_only_its_own_pending(self):
         os.makedirs(os.path.join(self.seat, "reports"))
