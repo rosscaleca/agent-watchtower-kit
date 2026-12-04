@@ -213,26 +213,39 @@ def audience_of(recipients: dict, address) -> Optional[str]:
     return None
 
 
+def leak_settings_problem(settings) -> Optional[str]:
+    """Why the config's ``leak_patterns`` / ``leak_words`` cannot be used, naming the key, or None.
+    Absent or null is none configured; anything else must be a list of non-empty strings. A
+    wrong type must refuse, never quietly turn the seat's own leak words off."""
+    for key in ("leak_patterns", "leak_words"):
+        v = (settings or {}).get(key)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, str) and x for x in v)):
+            return "invalid %s in config (it must be a list of non-empty strings)" % key
+    return None
+
+
 def leak_findings(text: str, settings: dict) -> list:
-    """Distinct KINDS of leak in ``text`` (never the values). IPs and emails use mask.py's broad,
-    fail-closed detector; the rest are default patterns plus the config's ``leak_patterns`` and
-    ``leak_words`` (words match case-insensitively on word boundaries)."""
+    """Distinct KINDS of leak in ``text`` (never the values). IPs, phone numbers and emails use
+    mask.py's fail-closed detector; the rest are default patterns plus the config's
+    ``leak_patterns`` and ``leak_words``. A word matches case-insensitively as a whole word: not
+    glued to a letter, digit or underscore on either side, so ``#acme-ops`` and ``C++`` match too."""
     text = text if isinstance(text, str) else str(text)
     settings = settings or {}
     found = list(mask.leak_kinds(text))
     for rx, kind in _DEFAULT_PATTERNS:
         if rx.search(text):
             found.append(kind)
-    pats = settings.get("leak_patterns") or []
-    for pat in pats if isinstance(pats, list) else []:
+    problem = leak_settings_problem(settings)
+    if problem:
+        return _dedupe(found + [problem])
+    for pat in settings.get("leak_patterns") or []:
         try:
             if re.search(pat, text):
                 found.append("configured pattern")
-        except (re.error, TypeError):
+        except re.error:
             found.append("invalid leak pattern in config")
-    words = settings.get("leak_words") or []
-    for w in words if isinstance(words, list) else []:
-        if isinstance(w, str) and w and re.search(r"\b%s\b" % re.escape(w), text, re.I):
+    for w in settings.get("leak_words") or []:
+        if re.search(r"(?<!\w)%s(?!\w)" % re.escape(w), text, re.I):
             found.append("word %r" % w)
     return _dedupe(found)
 

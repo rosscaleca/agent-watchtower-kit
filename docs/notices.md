@@ -127,13 +127,13 @@ A seat keeps two files for its notices, beside its sender list. Both change only
 | `brand`, `signature`, `actions_note` | The header eyebrow, the sign-off and the note under "Recommended actions", for the owner, agent and correspondent-reply audiences |
 | `client_brand`, `client_signature`, `client_actions_note` | The same for the client audience |
 | `ack_text` | The fixed words of an [acknowledgement to a correspondent](agent-email.md#the-fixed-acknowledgement). Its subject is fixed too: the correspondent prefix, then `Received` |
-| `leak_patterns`, `leak_words` | What the leak check refuses besides its defaults: regular expressions, and words matched whole and case-insensitively. The seat's internal names go here |
+| `leak_patterns`, `leak_words` | What the leak check refuses besides its defaults: lists of regular expressions, and of words matched whole and case-insensitively (a word may start or end with punctuation: `#acme-ops`, `C++`). The seat's internal names go here. Any other type is refused |
 | `send_command` | The argv of the [send command](#the-send-command), run in the seat directory |
 | `output_shape` | `plain` (default) or `mcp`: how to read the send command's reply |
 | `send_input` | `stdin` (default) or `argv`: how the send command gets its payload |
 | `log` | The log's path inside the seat. Default `reports/mail.tsv` |
 
-The SMS policy is not here. It lives in the outbound guard's host config, outside every seat ([turning SMS on](agent-sms.md#turning-it-on)).
+Any other key is refused, naming it, so a misspelt key cannot quietly switch a setting off. The SMS policy is not here. It lives in the outbound guard's host config, outside every seat ([turning SMS on](agent-sms.md#turning-it-on)).
 
 ### `context/recipients.json`
 
@@ -157,7 +157,7 @@ The [outbound guards](agent-email.md#outbound-guards) say what each audience may
 - **It runs in the seat directory,** with a 120-second timeout.
 - **It gets one JSON object on stdin:** `to` (a list), `cc` (a list, present when there is a cc), `subject`, `text`, `html` and `client_id`. Use `client_id` as the provider's idempotency key where it has one. With `send_input` `argv` the object comes as the last argument instead, where the process list shows it; prefer stdin.
 - **It prints one JSON object:** `id`, `status` (`sent` when sent), `to_addresses` and `cc_addresses` as the provider reports them. With `output_shape` `mcp`, it prints `{"content": [{"text": "<that object as JSON>"}], "isError": false}` instead.
-- **A non-zero exit, a timeout or unreadable output** is `send NOT verified`.
+- **A non-zero exit, a timeout or unreadable output** is `send NOT verified`, and so is output that is not valid UTF-8.
 
 Because `notify.py` runs it as its own subprocess, a permission deny rule on the wrapper's send verbs stops the agent calling it directly without stopping `notify.py` ([the template's settings](../templates/pm-project/README.md#permission-settings)).
 

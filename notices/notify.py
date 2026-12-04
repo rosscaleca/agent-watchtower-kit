@@ -26,6 +26,10 @@ _SPEC_KEYS = frozenset({"client_id", "subject", "kind", "to", "cc", "approved", 
                         "meta", "findings", "findings_heading", "sections", "untrusted", "actions", "footer"})
 _CLIENT_ID = re.compile(r"\A[A-Za-z0-9._:-]{1,200}\Z")
 _ACK_KEYS = {"client_id", "subject", "to", "kind"}
+# Every key of context/notices.json this script reads; any other key is refused (docs/notices.md).
+SETTINGS_KEYS = frozenset({"prefixes", "brand", "signature", "actions_note", "client_brand",
+                           "client_signature", "client_actions_note", "ack_text", "leak_patterns",
+                           "leak_words", "send_command", "output_shape", "send_input", "log"})
 ACK_SUBJECT = "Received"   # a correspondent ack's subject is the correspondent prefix, then this
 
 
@@ -84,6 +88,9 @@ def _inside(seat, path):
 
 
 def load_settings(seat):
+    """``context/notices.json``. Every key must be one this script reads (``SETTINGS_KEYS``): a
+    misspelt ``leak_word`` would otherwise be ignored and switch the seat's leak words off. A
+    wrong-typed ``leak_words`` or ``leak_patterns`` is refused here too, for every audience."""
     path = os.path.join(seat, "context", "notices.json")
     try:
         with open(path, encoding="utf-8") as f:
@@ -92,6 +99,12 @@ def load_settings(seat):
         _refuse("notices.json is missing or unreadable (%s)" % type(e).__name__)
     if not isinstance(cfg, dict):
         _refuse("notices.json must be a JSON object")
+    for k in sorted(set(cfg) - SETTINGS_KEYS):
+        _refuse("notices.json key %s is not one notify.py reads (misspelt?); the keys are %s"
+                % (repr(k)[:60], ", ".join(sorted(SETTINGS_KEYS))))
+    problem = guard.leak_settings_problem(cfg)
+    if problem:
+        _refuse("notices.json: %s" % problem)
     return cfg
 
 
@@ -305,23 +318,31 @@ def run(spec_path, seat, preview):
         _refuse("could not write the pending log row (%s); nothing was sent" % type(e).__name__)
     payload = json.dumps(args)
     try:                                                             # 9
+        # Bytes, not text: the reply is decoded below, so a byte that is not UTF-8 is "not
+        # verified" (exit 3) rather than an exception after the mail may have gone.
         if input_mode == "stdin":
-            proc = subprocess.run(argv, input=payload, capture_output=True, text=True,
+            proc = subprocess.run(argv, input=payload.encode("utf-8"), capture_output=True,
                                   timeout=SEND_TIMEOUT, cwd=seat)
         else:
-            proc = subprocess.run(argv + [payload], capture_output=True, text=True,
-                                  timeout=SEND_TIMEOUT, cwd=seat)
+            proc = subprocess.run(argv + [payload], capture_output=True, timeout=SEND_TIMEOUT, cwd=seat)
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         return _not_verified("the send command timed out", _msg_id(out), tail)
     except OSError as e:
         return _not_verified("the send command could not run (%s)" % type(e).__name__, None, tail)
+    raw = proc.stdout or b""
     if proc.returncode != 0:
-        return _not_verified("the send command exited %d" % proc.returncode, _msg_id(proc.stdout), tail)
+        return _not_verified("the send command exited %d" % proc.returncode,
+                             _msg_id(raw.decode("utf-8", "replace")), tail)
+    try:
+        stdout = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return _not_verified("the send command's reply is not valid UTF-8",
+                             _msg_id(raw.decode("utf-8", "replace")), tail)
     try:                                                             # 10
-        reply = parse_send_output(proc.stdout, shape)
+        reply = parse_send_output(stdout, shape)
     except ValueError as e:
-        return _not_verified(str(e), _msg_id(proc.stdout), tail)
+        return _not_verified(str(e), _msg_id(stdout), tail)
     mid = reply.get("id") if isinstance(reply.get("id"), str) else None
     if reply.get("isError"):
         return _not_verified("the provider reported an error", mid, tail)

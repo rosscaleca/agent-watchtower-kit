@@ -136,5 +136,54 @@ class MaskTests(unittest.TestCase):
         self.assertTrue(mask.check_snapshot({"a": "p***@y.example,pat@acme.example"}))
 
 
+class PhoneTests(unittest.TestCase):
+    """F1: a phone number is 10 to 15 digits, an optional leading ``+``, and only spaces, hyphens
+    and parentheses between digits. Invented numbers only: 555-01xx, and the UK drama range."""
+
+    FORMATTED = {"+1 555-010-0123": "0123", "(555) 010-0123": "0123", "+44 20 7946 0958": "0958",
+                 "555-010-0123": "0123", "+15550100123": "0123", "+1 (555) 010-0124": "0124",
+                 "+1 555 0100 123": "0123", "1-555-010-0199": "0199"}
+
+    def test_formatted_numbers_are_masked_to_their_last_four_digits(self):
+        for raw, last4 in self.FORMATTED.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(mask.mask_text("call %s now" % raw), "call …%s now" % last4)
+                self.assertEqual(mask.mask_text("call %s." % raw), "call …%s." % last4)
+                self.assertEqual(mask.mask_text("(%s)" % raw), "(\u2026%s)" % last4)
+
+    def test_formatted_numbers_are_detected_and_their_masked_form_is_not(self):
+        for raw in self.FORMATTED:
+            with self.subTest(raw=raw):
+                self.assertEqual(mask.leak_kinds("call %s now" % raw), ["phone number"])
+                self.assertEqual(mask.check_snapshot({"n": "call " + raw}), ["n: raw phone"])
+                self.assertEqual(mask.check_snapshot({"n": mask.mask_text("call " + raw)}), [])
+
+    NOT_PHONES = (
+        "9dfec736a1b2c3d4e5f60718293a4b5c6d7e8f90", "commit 1234567890abcdef", "abcdef1234567890",
+        "203.0.113.45", "from 198.51.100.7 and 203.0.113.9", "2001:db8::1",
+        "2026-12-04", "2026-12-04T10:00:00Z", "2026-12-04 10:00:00", "2026-12-04 10:00",
+        "10:00 2026-12-04", "2026-12-03T16:05:29Z at 16:05 on 11-23", "2026-12-01 - 2026-12-07",
+        "16.0.17932.21140", "Version 2411 (Build 18227.20162)", "build 10.0.26100.2605",
+        "555.010.0123", "555-0123", "+1555010012345678",
+    )
+
+    def test_shas_ips_dates_times_and_builds_are_not_phones(self):
+        from notices import guard
+        for s in self.NOT_PHONES:
+            with self.subTest(s=s):
+                self.assertNotIn("phone number", mask.leak_kinds(s))
+                self.assertNotIn("phone number", guard.leak_findings(s, {}))
+                self.assertNotIn("…", mask.mask_text(s))
+                self.assertFalse([p for p in mask.check_snapshot({"a": s}) if "phone" in p])
+
+    def test_long_runs_stay_fast(self):
+        import time
+        for src in ("1 " * 200000 + "x", "1-" * 200000 + ".5", "(1) " * 100000):
+            t0 = time.time()
+            mask.mask_text(src)
+            mask.check_snapshot({"a": src})
+            self.assertLess(time.time() - t0, 5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

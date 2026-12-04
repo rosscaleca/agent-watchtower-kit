@@ -142,6 +142,45 @@ class GuardTests(unittest.TestCase):
             for v in ("pat@acme.example", "1234567", "someone"):
                 self.assertNotIn(v, " ".join(f))
 
+    # F1: a phone number in any common format is a leak, named by kind only
+    def test_formatted_phone_number_refused_for_client(self):
+        for raw in ("+1 555-010-0123", "(555) 010-0123", "+44 20 7946 0958", "555-010-0123"):
+            with self.subTest(raw=raw):
+                self.assertIn("phone number", guard.leak_findings("call %s today" % raw, {}))
+                r = self.check(["security@acme.example"], "findings", text="call %s today" % raw)
+                self.assertFalse(r.ok)
+                self.assertIn("client text contains phone number", r.reasons)
+                self.assertNotIn(raw, " ".join(r.reasons))
+
+    # F2: a word that starts or ends with punctuation still matches as a whole word
+    def test_leak_words_with_edge_punctuation_match(self):
+        for word, text in (("acme.internal", "see acme.internal today"), ("(acme)", "the (acme) team"),
+                           ("#acme-ops", "post it in #acme-ops"), ("C++", "we use C++ here"),
+                           (".corp", "on .corp hosts"), ("Project X.", "ask Project X."),
+                           ("acme.internal", "ACME.INTERNAL")):
+            with self.subTest(word=word):
+                self.assertIn("word %r" % word, guard.leak_findings(text, {"leak_words": [word]}))
+        # Still whole words only: no match glued to a letter, digit or underscore.
+        for word, text in (("acme.internal", "xacme.internal"), ("acme.internal", "acme.internals"),
+                           ("#acme-ops", "#acme-ops_2"), ("seat", "seated")):
+            with self.subTest(word=word, text=text):
+                self.assertEqual(guard.leak_findings(text, {"leak_words": [word]}), [])
+
+    # NIO-3: a wrong-typed leak setting fails closed, naming the key, like a bad regex
+    def test_wrong_typed_leak_settings_fail_closed(self):
+        for key, value in (("leak_words", "watchtower"), ("leak_words", ["ok", 5]), ("leak_words", [""]),
+                           ("leak_words", {"a": 1}), ("leak_patterns", r"ACME-INT-\d+"),
+                           ("leak_patterns", 7)):
+            with self.subTest(key=key, value=value):
+                found = guard.leak_findings("nothing here", {key: value})
+                self.assertTrue(any(key in f for f in found), found)
+                r = self.check(["security@acme.example"], "findings", text="nothing here",
+                               settings={key: value})
+                self.assertFalse(r.ok)
+                self.assertIn(key, " ".join(r.reasons))
+        for value in (None, []):
+            self.assertEqual(guard.leak_findings("nothing here", {"leak_words": value, "leak_patterns": value}), [])
+
     def test_leak_clean_text(self):
         self.assertEqual(guard.leak_findings("Everything is fine, 12345 ok.", {}), [])
 

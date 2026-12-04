@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -355,6 +356,39 @@ class Refusals(NotifyCase):
         rc, o = self.run_notify(self.spec())
         self.assertEqual(rc, 2)
 
+    # NIO-3: a misspelt or wrong-typed key in notices.json is refused, never silently ignored
+    def test_unknown_notices_key_refused_and_named(self):
+        for key in ("leak_word", "Leak_Words", "always_cc", "sms", "signatrue"):
+            with self.subTest(key=key):
+                cfg = dict(self.cfg)
+                cfg[key] = ["watchtower"]
+                self.write_json("notices.json", cfg)
+                rc, o = self.run_notify(self.spec())
+                self.assertEqual(rc, 2, o)
+                self.assertIn("notices.json", o)
+                self.assertIn(repr(key), o)
+        self.assertEqual(self.call_count(), 0)
+
+    def test_wrong_typed_leak_settings_refused_for_every_audience(self):
+        for key, value in (("leak_words", "watchtower"), ("leak_patterns", r"ACME-INT-\d+"),
+                           ("leak_words", ["ok", 5]), ("leak_patterns", {"p": 1})):
+            for spec in (self.spec(), self.spec(client_id="c-1", subject="Acme: Notice",
+                                                to=["security@acme.example"])):
+                with self.subTest(key=key, value=value, to=spec.get("to")):
+                    self.cfg[key] = value
+                    self.save_cfg()
+                    rc, o = self.run_notify(spec)
+                    self.assertEqual(rc, 2, o)
+                    self.assertIn(key, o)
+            self.cfg[key] = []
+        self.assertEqual(self.call_count(), 0)
+
+    def test_every_documented_notices_key_is_accepted(self):
+        self.cfg.update({"client_actions_note": "", "send_input": "stdin", "log": "reports/mail.tsv"})
+        self.save_cfg()
+        rc, o = self.run_notify(self.spec())
+        self.assertEqual(rc, 0, o)
+
 
 class Failures(NotifyCase):
     def test_status_not_sent_exit_3_names_id(self):
@@ -401,6 +435,36 @@ class Failures(NotifyCase):
                 rc, o = self.run_notify(self.spec(client_id="id-n%d" % i))
                 self.assertEqual(rc, 3, o)
                 self.assertIn("to_addresses do not match", o)
+
+    # NIO-1: a reply that is not valid UTF-8 is "send NOT verified" (exit 3), never a traceback
+    def test_non_utf8_reply_not_verified(self):
+        for i, mode in enumerate(("non-utf8", "non-utf8-inside")):
+            with self.subTest(mode=mode):
+                os.environ["FAKE_SEND_MODE"] = mode
+                rc, o = self.run_notify(self.spec(client_id="id-u%d" % i))
+                self.assertEqual(rc, 3, o)
+                self.assertTrue(o.startswith("send NOT verified: "), o)
+                self.assertIn("UTF-8", o)
+                self.assertIn("pending log row stays", o)
+                rows = [r for r in self.log_rows()[1:] if r[4] == "id-u%d" % i]
+                self.assertEqual([r[1] for r in rows], ["pending"])
+        self.assertEqual(self.call_count(), 2)
+        os.environ.pop("FAKE_SEND_MODE")
+        rc, o = self.run_notify(self.spec(client_id="id-u0"))
+        self.assertEqual(rc, 3)
+        self.assertIn("pending since", o)
+        self.assertEqual(self.call_count(), 2)
+
+    def test_non_utf8_reply_through_the_cli(self):
+        p = os.path.join(self.seat, "spec.json")
+        with open(p, "w") as f:
+            json.dump(self.spec(), f)
+        env = dict(os.environ, FAKE_SEND_MODE="non-utf8")
+        proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "..", "notices", "notify.py"), p,
+                               "--seat", self.seat], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn("send NOT verified", proc.stdout)
+        self.assertNotIn("Traceback", proc.stderr)
 
     def test_mcp_shape_unwrapped(self):
         self.cfg["output_shape"] = "mcp"

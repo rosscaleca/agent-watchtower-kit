@@ -19,6 +19,20 @@ _V6_LEAK = re.compile(
     r"[0-9A-Fa-f]::|::[0-9A-Fa-f]|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}")
 _SPLIT = re.compile(r'[\s,;:<>()"\[\]]+')
 _NUMBER = re.compile(r"\d+")
+# A phone number: 10 to 15 digits, an optional leading "+" (or "(" before the first digit), and
+# between digits only spaces, hyphens and parentheses, at most three in a row. Dots never separate,
+# so a version string, an IP or a dotted date is not one. The match is always a whole run of digits
+# and separators: it never starts or ends inside a longer run, and never touches a letter, an
+# underscore, a dotted number or a time ("10:00"), so "2026-12-04 10:00" is a date and a time.
+_SEP = r"[ ()\-]"
+_PHONE = re.compile(
+    r"(?:(?<![\w+])\+"                                   # a "+" starts a number of its own, or
+    r"|(?<![\w+])(?<!\d[.:])"                            # a digit (or "(") that starts a run:
+    r"(?<!\d" + _SEP + r")(?<!\d" + _SEP + r"{2})(?<!\d" + _SEP + r"{3})"
+    r"\(?(?=\d))"
+    r"\d(?:" + _SEP + r"{0,3}\d)*"                       # digits, separators between them
+    r"(?!\w|[.:]\d|" + _SEP + r"{1,3}\d)")               # and the run ends here
+_PHONE_DIGITS = (10, 15)
 
 
 def _valid(candidate: str):
@@ -129,9 +143,28 @@ def mask_numbers(s: str, min_digits: int = 5) -> str:
     return _NUMBER.sub(lambda m: "[number]" if len(m.group()) >= min_digits else m.group(), s)
 
 
+def _is_phone(m) -> bool:
+    lo, hi = _PHONE_DIGITS
+    return lo <= sum(c.isdigit() for c in m.group()) <= hi
+
+
+def mask_phones(s: str) -> str:
+    """``+1 (555) 010-0123`` -> ``…0123``: a phone number keeps its last four digits, as the
+    outbound guard shows one. A run of more than 15 digits is not a phone number (two numbers
+    separated by a space alone read as one such run), so ``mask_numbers`` is what is left for it."""
+    def one(m):
+        if not _is_phone(m):
+            return m.group()
+        # A "(" with no ")" in the number belongs to the text around it: "(555-010-0123)".
+        keep = "(" if m.group().startswith("(") and ")" not in m.group() else ""
+        return keep + "…" + "".join(c for c in m.group() if c.isdigit())[-4:]
+    return _PHONE.sub(one, s)
+
+
 def mask_text(s: str) -> str:
-    """Emails, then IPs, then long numbers (the order matters: IPs and emails hold digits)."""
-    return mask_numbers(mask_ip(mask_email(s)))
+    """Emails, then IPs, then phone numbers, then long numbers (the order matters: each of the
+    earlier ones holds digits)."""
+    return mask_numbers(mask_phones(mask_ip(mask_email(s))))
 
 
 def cut_device_name(s: str) -> str:
@@ -144,11 +177,14 @@ def snapshot_meta(generated_at: str, sources: list) -> dict:
 
 
 def _leaks(text: str) -> list:
-    """Kinds of leak in ``text``. Deliberately broader than the maskers, with its own heuristics, so
-    they share no blind spot: any IPv4 shape, any IPv6 shape (valid or not), any unmasked email shape."""
+    """Kinds of leak in ``text``. For IPs and emails, deliberately broader than the maskers, with
+    its own heuristics, so they share no blind spot: any IPv4 shape, any IPv6 shape (valid or not),
+    any unmasked email shape. Phone numbers use the masker's own pattern."""
     kinds = []
     if _IPV4_BROAD.search(text) or _V6_LEAK.search(text) or _ipv6_spans(text):
         kinds.append("raw IP")
+    if any(_is_phone(m) for m in _PHONE.finditer(text)):
+        kinds.append("raw phone")
     for part in _SPLIT.split(text):
         segs = part.split("@")
         for k in range(1, len(segs)):
@@ -162,9 +198,10 @@ def _leaks(text: str) -> list:
 
 
 def leak_kinds(text: str) -> list:
-    """Distinct kinds of leak the broad detector finds in ``text`` ("IP address", "email address"),
-    never the matched values. Fail-closed: any IP or email shape counts, valid or not."""
-    names = {"raw IP": "IP address", "raw email": "email address"}
+    """Distinct kinds of leak the broad detector finds in ``text`` ("IP address", "phone number",
+    "email address"), never the matched values. Fail-closed: any IP or email shape counts, valid or
+    not."""
+    names = {"raw IP": "IP address", "raw phone": "phone number", "raw email": "email address"}
     return [names[k] for k in _leaks(text)]
 
 

@@ -38,6 +38,14 @@ elif mode == "odd-id":
     reply["id"] = "m\tx\ny"
 elif mode == "sleep":
     time.sleep(30)
+if mode == "non-utf8":            # one Latin-1 byte ahead of a reply that is otherwise fine
+    sys.stdout.flush()
+    sys.stdout.buffer.write(b"\xe9 " + json.dumps(reply).encode() + b"\n")
+    sys.exit(0)
+if mode == "non-utf8-inside":     # a Latin-1 display name in a field the verifier never reads
+    raw = json.dumps(dict(reply, from_address="SEAT_NAME <seat@example.com>")).encode()
+    sys.stdout.buffer.write(raw.replace(b"SEAT_NAME", b"Acm\xe9 PM") + b"\n")
+    sys.exit(0)
 if mode in ("mcp-wrapped", "mcp-error"):
     print(json.dumps({"content": [{"type": "text", "text": json.dumps(reply)}], "isError": mode == "mcp-error"}))
 else:
