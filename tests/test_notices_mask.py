@@ -145,6 +145,11 @@ class AddressShapeTests(unittest.TestCase):
         self.assertEqual(mask.check_snapshot({"e": '"pat lee"@acme.example'}), ["e: raw email"])
         self.assertEqual(mask.check_snapshot({"e": mask.mask_text(s)}), [])
         self.assertEqual(mask.leak_kinds('he said "hi" and left'), [])
+        # The masker takes a quoted local part only where an address can start; the detector
+        # takes any, so a glued one is refused rather than half-masked.
+        glued = 'x"5"@acme.example'
+        self.assertEqual(mask.leak_kinds(glued), ["email address"])
+        self.assertEqual(mask.mask_email("a " + glued), "a " + glued)
 
     # F6: credentials in a URL are masked whole, user name included
     def test_credentials_in_a_url(self):
@@ -206,7 +211,9 @@ class PhoneTests(unittest.TestCase):
         from collections import Counter
         corpus = list(self.FORMATTED) + list(self.NOT_PHONES) + [
             "acct 555010012345", "+15550100123", "(555) 0100123", "+1 555 0100123", "id 12345 and 555 010 0123",
-            "555-010-0123, 555-010-0124 and +44 20 7946 0958", "pat@acme.example 203.0.113.9 5550100123"]
+            "555-010-0123, 555-010-0124 and +44 20 7946 0958", "pat@acme.example 203.0.113.9 5550100123",
+            '0_0"b0499:785b()-x"5"@_6-/64.0@x97._"2@', "card 4111 1111 1111 1111 and 4111 1111 11111",
+            "16:05 0 5136420-143039 134 and 121-6997-0461-918--62"]
         for s in corpus:
             with self.subTest(s=s):
                 before = mask.mask_numbers(mask.mask_ip(mask.mask_email(s)))

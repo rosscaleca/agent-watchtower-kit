@@ -12,6 +12,7 @@ _EMAIL = re.compile(
     r'(?<![^%s])[^%s]+@(?:[^%s.]+\.)+[^%s.]+' % ((_NOT_ADDR,) * 4))
 # A quoted local part ("pat lee"@acme.example) is legal, if rare; the class above stops at '"'.
 _QUOTED_EMAIL = re.compile(r'(?<![^%s])"([^"\r\n]{1,64})"@((?:[^%s.]+\.)+[^%s.]+)' % ((_NOT_ADDR,) * 3))
+_QUOTED_EMAIL_LEAK = re.compile(r'"[^"\r\n]{1,64}"@(?:[^%s.]+\.)+[^%s.]+' % ((_NOT_ADDR,) * 2))
 # The user name and password in a URL (https://user:pw@host/); masked whole, never one part of it.
 _URL_USERINFO = re.compile(r"(?<=://)[^/?#\s@]+@")
 _URL_USERINFO_LEAK = re.compile(r"://(?!\[credentials\]@)[^/?#\s@]+@")
@@ -332,7 +333,7 @@ def _leaks(text: str) -> list:
             kinds.append(kind)
     if _URL_USERINFO_LEAK.search(text):
         kinds.append("raw credentials")
-    if _QUOTED_EMAIL.search(text):
+    if _QUOTED_EMAIL_LEAK.search(text):
         kinds.append("raw email")
     for part in _SPLIT.split(text) if "raw email" not in kinds else ():
         segs = part.split("@")
