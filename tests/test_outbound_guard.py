@@ -134,7 +134,7 @@ class TestGuard(Base):
         reason = self.decide(self.event(cwd=self.top, to=NUM, text="hi"))
         self.assertIn("no seat config: outbound sends are off here", reason)
 
-    # OG-3: the event's cwd follows the agent's own `cd`, so it never picks the seat
+    # The event's cwd follows the agent's own `cd`, so it never picks the seat
     def test_seat_comes_from_project_dir_not_cwd(self):
         self.project(self.top)        # a session started outside every seat, then cd'd into one
         reason = self.decide(self.event(cwd=self.root, to=NUM, text="hi"))
@@ -175,7 +175,7 @@ class TestGuard(Base):
         self.project(self.root)
         self.assertIsNone(self.decide(self.event(to=NUM, text="hi")))
 
-    # OG-4 (b): a sibling whose name starts with a seat's name is not inside that seat
+    # A sibling whose name starts with a seat's name is not inside that seat
     def test_prefix_sibling_does_not_get_the_seats_policy(self):
         sibling = self.root + "-two"
         os.makedirs(sibling)
@@ -238,7 +238,7 @@ class TestGuard(Base):
         self.assertIsNotNone(self.decide(self.event(to=12345, text="a")))            # other type
         self.assertIsNotNone(self.decide(self.event(to=[{"name": "x"}], text="a")))
 
-    # OG-2: a recipient object carries a recipient and, at most, a display name
+    # A recipient object carries a recipient and, at most, a display name
     def test_recipient_object_keys_outside_the_known_set_are_denied(self):
         for extra in ({"cc": "+15550100999"}, {"bcc": ["+15550100999"]}, {"text": "x" * 1000},
                       {"fallback": "+15550100999"}, {"media_url": "https://example.com/a.png"}):
@@ -293,7 +293,7 @@ class TestGuard(Base):
         self.assertIsNone(self.decide(self.event(to=NUM, text="x" * 160)))
         reason = self.decide(self.event(to=NUM, text="x" * 161))
         self.assertIn("160", reason)
-        # OG-8: the limit is in characters; nothing here promises a single SMS segment
+        # The limit is in characters; nothing here promises a single SMS segment
         self.assertNotIn("one segment", reason)
         self.assertIn("characters, not SMS segments", reason)
         self.policy(sms={"enabled": True, "numbers": [NUM], "default_country_code": "1", "max_chars": 10})
@@ -338,7 +338,7 @@ class TestGuard(Base):
         self.assertIn("day", self.send(self.event(to=NUM, text="a"), now=t + timedelta(hours=1)))
         self.assertIsNone(self.send(self.event(to=NUM, text="a"), now=NOW + timedelta(hours=30)))
 
-    # OG-1: the caps count texts, and every recipient entry in a call is one text
+    # The caps count texts, and every recipient entry in a call is one text
     def test_rate_cap_counts_texts_not_calls(self):
         self.policy(sms={"enabled": True, "numbers": [NUM, NUM2], "per_hour": 3})
         reason = self.send(self.event(to=[NUM, NUM2, NUM, NUM2], text="a"))
@@ -370,7 +370,7 @@ class TestGuard(Base):
         self.assertIn("day", self.send(self.event(to=NUM, text="a"), now=NOW + timedelta(hours=2)))
         self.assertEqual(len(self.recorded()), 5)
 
-    # OG-4 (a): the re-check under the lock is what stops two sessions both taking the last slot
+    # The re-check under the lock is what stops two sessions both taking the last slot
     def test_concurrent_sends_take_exactly_the_cap(self):
         import threading
         callers = 12

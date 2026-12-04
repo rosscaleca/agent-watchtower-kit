@@ -357,7 +357,7 @@ class Refusals(NotifyCase):
         rc, o = self.run_notify(self.spec())
         self.assertEqual(rc, 2)
 
-    # NIO-3: a misspelt or wrong-typed key in notices.json is refused, never silently ignored
+    # A misspelt or wrong-typed key in notices.json is refused, never silently ignored
     def test_unknown_notices_key_refused_and_named(self):
         for key in ("leak_word", "Leak_Words", "always_cc", "sms", "signatrue"):
             with self.subTest(key=key):
@@ -392,7 +392,7 @@ class Refusals(NotifyCase):
 
 
 class SpecShape(NotifyCase):
-    # NIO-5: a malformed sub-field is a refusal (exit 2), never a traceback
+    # A malformed sub-field is a refusal (exit 2), never a traceback
     def test_malformed_sub_fields_refused(self):
         bad = [("sections", [{"heading": "H", "bullets": 5}]), ("sections", [{"heading": "H", "table": "x"}]),
                ("sections", [{"heading": "H", "table": {"rows": [5]}}]),
@@ -415,7 +415,7 @@ class SpecShape(NotifyCase):
         with open(out, encoding="utf-8") as f:
             self.assertIn("\\ud800", f.read())
 
-    # NIO-7: a preview never writes over the seat's config or its log
+    # A preview never writes over the seat's config or its log
     def test_preview_refuses_the_seats_context_and_log(self):
         self.run_notify(self.spec(client_id="id-sent"))
         ctx = os.path.join(self.seat, "context")
@@ -440,7 +440,7 @@ class SpecShape(NotifyCase):
         rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
         self.assertEqual(rc, 0, o)
 
-    # NIO-7, final: a preview goes only into the seat's existing reports/ or the system temp dir
+    # A preview goes only into the seat's existing reports/ or the system temp dir
     def test_preview_into_reports_or_the_temp_dir_writes(self):
         os.makedirs(os.path.join(self.seat, "reports"))
         other = tempfile.mkdtemp()
@@ -579,7 +579,7 @@ class SpecShape(NotifyCase):
 
 
 class Failures(NotifyCase):
-    # NIO-6: a send command that cannot start sent nothing, so its pending row is closed
+    # A send command that cannot start sent nothing, so its pending row is closed
     def test_send_command_that_cannot_start_closes_its_pending_row(self):
         self.cfg["send_command"] = [os.path.join(self.seat, "bin", "no-such-cli")]
         self.save_cfg()
@@ -705,7 +705,7 @@ class Failures(NotifyCase):
                 self.assertEqual(rc, 3, o)
                 self.assertIn("to_addresses do not match", o)
 
-    # NIO-1: a reply that is not valid UTF-8 is "send NOT verified" (exit 3), never a traceback
+    # A reply that is not valid UTF-8 is "send NOT verified" (exit 3), never a traceback
     def test_non_utf8_reply_not_verified(self):
         for i, mode in enumerate(("non-utf8", "non-utf8-inside")):
             with self.subTest(mode=mode):

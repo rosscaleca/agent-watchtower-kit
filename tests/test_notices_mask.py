@@ -137,7 +137,7 @@ class MaskTests(unittest.TestCase):
 
 
 class AddressShapeTests(unittest.TestCase):
-    # F5: a quoted local part is legal, and the masker and the detector both see it
+    # A quoted local part is legal, and the masker and the detector both see it
     def test_quoted_local_part(self):
         s = 'mail "pat lee"@acme.example now'
         self.assertEqual(mask.mask_email(s), "mail p***@acme.example now")
@@ -151,7 +151,7 @@ class AddressShapeTests(unittest.TestCase):
         self.assertEqual(mask.leak_kinds(glued), ["email address"])
         self.assertEqual(mask.mask_email("a " + glued), "a " + glued)
 
-    # F6: credentials in a URL are masked whole, user name included
+    # Credentials in a URL are masked whole, user name included
     def test_credentials_in_a_url(self):
         s = "see https://pat.lee:s3cret@host.example/x now"
         self.assertEqual(mask.mask_text(s), "see https://[credentials]@host.example/x now")
@@ -165,7 +165,7 @@ class AddressShapeTests(unittest.TestCase):
 
 
 class PhoneTests(unittest.TestCase):
-    """F1: a phone number is 10 to 15 digits, an optional leading ``+``, and only spaces, hyphens
+    """A phone number is 10 to 15 digits, an optional leading ``+``, and only spaces, hyphens
     and parentheses between digits. Invented numbers only: 555-01xx, and the UK drama range."""
 
     FORMATTED = {"+1 555-010-0123": "0123", "(555) 010-0123": "0123", "+44 20 7946 0958": "0958",

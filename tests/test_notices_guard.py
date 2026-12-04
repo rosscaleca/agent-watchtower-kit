@@ -142,7 +142,7 @@ class GuardTests(unittest.TestCase):
             for v in ("pat@acme.example", "1234567", "someone"):
                 self.assertNotIn(v, " ".join(f))
 
-    # F1: a phone number in any common format is a leak, named by kind only
+    # A phone number in any common format is a leak, named by kind only
     def test_formatted_phone_number_refused_for_client(self):
         for raw in ("+1 555-010-0123", "(555) 010-0123", "+44 20 7946 0958", "555-010-0123"):
             with self.subTest(raw=raw):
@@ -152,7 +152,7 @@ class GuardTests(unittest.TestCase):
                 self.assertIn("client text contains phone number", r.reasons)
                 self.assertNotIn(raw, " ".join(r.reasons))
 
-    # F2: a word that starts or ends with punctuation still matches as a whole word
+    # A word that starts or ends with punctuation still matches as a whole word
     def test_leak_words_with_edge_punctuation_match(self):
         for word, text in (("acme.internal", "see acme.internal today"), ("(acme)", "the (acme) team"),
                            ("#acme-ops", "post it in #acme-ops"), ("C++", "we use C++ here"),
@@ -171,7 +171,7 @@ class GuardTests(unittest.TestCase):
             with self.subTest(word=word, text=text):
                 self.assertEqual(guard.leak_findings(text, {"leak_words": [word]}), [])
 
-    # NIO-3: a wrong-typed leak setting fails closed, naming the key, like a bad regex
+    # A wrong-typed leak setting fails closed, naming the key, like a bad regex
     def test_wrong_typed_leak_settings_fail_closed(self):
         for key, value in (("leak_words", "watchtower"), ("leak_words", ["ok", 5]), ("leak_words", [""]),
                            ("leak_words", {"a": 1}), ("leak_patterns", r"ACME-INT-\d+"),
@@ -189,12 +189,12 @@ class GuardTests(unittest.TestCase):
     def test_leak_clean_text(self):
         self.assertEqual(guard.leak_findings("Everything is fine, 12345 ok.", {}), [])
 
-    # F4: six digits, the usual length of a one-time code, is already a long number
+    # Six digits, the usual length of a one-time code, is already a long number
     def test_six_digit_code_is_a_long_number_and_five_is_not(self):
         self.assertIn("long number", guard.leak_findings("your code is 482913", {}))
         self.assertNotIn("long number", guard.leak_findings("your code is 48291", {}))
 
-    # F5: an address with a quoted local part is still an address
+    # An address with a quoted local part is still an address
     def test_quoted_local_part_is_an_email_address(self):
         self.assertIn("email address", guard.leak_findings('write to "pat lee"@acme.example', {}))
 
@@ -314,7 +314,7 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             guard.load_recipients(make_seat(raw='{"owner": "owner@example.com"}'))
 
-    # NIO-2: a misspelt known key would silently drop what it carries (the owner's copy, say)
+    # A misspelt known key would silently drop what it carries (the owner's copy, say)
     def test_misspelt_known_key_refused(self):
         for key, known in (("always_CC", "always_cc"), ("alwayscc", "always_cc"), ("Always-Cc", "always_cc"),
                            ("always cc", "always_cc"), ("Owner", "owner"), ("client_senders_File",

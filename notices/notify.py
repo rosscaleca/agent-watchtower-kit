@@ -3,7 +3,8 @@
 
     python3 -I notices/notify.py <spec.json> --seat <seat dir> [--preview <out.html>]
 
-A preview goes only in the seat's existing ``reports/`` or the system temp directory.
+A preview goes only in the seat's existing ``reports/`` or the system temp directory (on macOS
+``$TMPDIR``, ``/var/folders/…/T``, not ``/tmp``).
 Exit 0 sent, previewed or already sent; 2 refused, nothing sent; 3 send failed or not verified, or
 verified but not logged. Output is only the status lines; the body is never printed. Stdlib only.
 """
