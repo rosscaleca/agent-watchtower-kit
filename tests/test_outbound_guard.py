@@ -28,6 +28,7 @@ NOW = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
 SMS_TOOL = "mcp__sms-connector__send_message"
 MAIL_TOOL = "mcp__mail-connector__send_email"
 NUM = "+15550100123"
+NUM2 = "+15550100124"
 
 
 class Base(unittest.TestCase):
@@ -38,6 +39,11 @@ class Base(unittest.TestCase):
         self.root = os.path.join(self.top, "acme")
         self.state = os.path.join(self.top, "state")
         os.makedirs(self.root)
+        # The seat comes from the session's project root, as Claude Code sets it for a hook. The
+        # patch also hides any value the test runner itself inherited.
+        env = mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.root})
+        env.start()
+        self.addCleanup(env.stop)
         self.cfg = {
             "deny": [],
             "send": [
@@ -59,6 +65,23 @@ class Base(unittest.TestCase):
 
     def event(self, tool=SMS_TOOL, cwd=None, **tool_input):
         return {"tool_name": tool, "cwd": cwd or self.root, "tool_input": tool_input}
+
+    def project(self, path):
+        """Set (or, with None, unset) the session's CLAUDE_PROJECT_DIR for the rest of the test."""
+        if path is None:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        else:
+            os.environ["CLAUDE_PROJECT_DIR"] = path
+
+    def recorded(self):
+        """The timestamps in the seat's rate state, or [] when nothing was recorded."""
+        if not os.path.isdir(self.state):
+            return []
+        files = [f for f in os.listdir(self.state) if f.endswith(".json")]
+        if not files:
+            return []
+        with open(os.path.join(self.state, files[0])) as fh:
+            return json.load(fh)["sent"]
 
     def decide(self, event, now=NOW, cfg="default"):
         """Decision only: records nothing."""
@@ -106,21 +129,61 @@ class TestGuard(Base):
         self.cfg["deny"] = ["mcp__sms-connector__send_message"]
         self.assertIsNotNone(self.decide(self.event(to=NUM, text="hi")))
 
-    def test_no_seat_for_cwd_denied(self):
+    def test_no_seat_for_project_dir_denied(self):
+        self.project(self.top)
         reason = self.decide(self.event(cwd=self.top, to=NUM, text="hi"))
         self.assertIn("no seat config: outbound sends are off here", reason)
 
-    def test_cwd_missing_or_relative_denied(self):
+    # OG-3: the event's cwd follows the agent's own `cd`, so it never picks the seat
+    def test_seat_comes_from_project_dir_not_cwd(self):
+        self.project(self.top)        # a session started outside every seat, then cd'd into one
+        reason = self.decide(self.event(cwd=self.root, to=NUM, text="hi"))
+        self.assertIn("no seat config", reason)
+        self.project(self.root)       # a seat's own session that cd'd out of it keeps its seat
+        self.assertIsNone(self.decide(self.event(cwd=self.top, to=NUM, text="hi")))
         ev = self.event(to=NUM, text="hi")
-        del ev["cwd"]
-        self.assertIsNotNone(self.decide(ev))
-        self.assertIsNotNone(self.decide(self.event(cwd="acme", to=NUM, text="hi")))
+        del ev["cwd"]                 # and needs no cwd at all
+        self.assertIsNone(self.decide(ev))
+
+    def test_cd_into_a_more_permissive_nested_seat_does_not_widen(self):
+        inner = os.path.join(self.root, "inner")
+        os.makedirs(inner)
+        self.policy(sms={"enabled": False, "numbers": [NUM]})
+        self.cfg["seats"][inner] = {"sms": {"enabled": True, "numbers": [NUM]}}
+        self.assertIn("not enabled", self.decide(self.event(cwd=inner, to=NUM, text="hi")))
+
+    def test_project_dir_missing_empty_or_relative_denied(self):
+        for value in (None, "", "acme", "./acme"):
+            with self.subTest(value=value):
+                self.project(value)
+                reason = self.decide(self.event(to=NUM, text="hi"))
+                self.assertIn("CLAUDE_PROJECT_DIR", reason)
+                self.assertIn("no seat", reason)
+                reason = self.decide(self.event(tool=MAIL_TOOL, to="owner@example.com"))
+                self.assertIn("CLAUDE_PROJECT_DIR", reason)
+        # A tool with no send rule is judged by its name alone, seat or not.
+        self.project(None)
+        self.assertIn("no send rule", self.decide(self.event(tool="mcp__other__send_text", to=NUM)))
+        self.assertIsNone(self.decide(self.event(tool="mcp__other__get_thread")))
 
     def test_longest_root_wins(self):
         inner = os.path.join(self.root, "inner")
         os.makedirs(inner)
         self.cfg["seats"][inner] = {"sms": {"enabled": False, "numbers": [NUM]}}
+        self.project(inner)
         self.assertIn("not enabled", self.decide(self.event(cwd=inner, to=NUM, text="hi")))
+        self.project(self.root)
+        self.assertIsNone(self.decide(self.event(to=NUM, text="hi")))
+
+    # OG-4 (b): a sibling whose name starts with a seat's name is not inside that seat
+    def test_prefix_sibling_does_not_get_the_seats_policy(self):
+        sibling = self.root + "-two"
+        os.makedirs(sibling)
+        self.project(sibling)
+        self.assertIn("no seat config", self.decide(self.event(cwd=sibling, to=NUM, text="hi")))
+        self.cfg["seats"][sibling] = {"sms": {"enabled": False, "numbers": [NUM]}}
+        self.assertIn("not enabled", self.decide(self.event(cwd=sibling, to=NUM, text="hi")))
+        self.project(self.root)
         self.assertIsNone(self.decide(self.event(to=NUM, text="hi")))
 
     def test_sms_disabled_denied(self):
@@ -174,6 +237,25 @@ class TestGuard(Base):
         self.assertIsNotNone(self.decide(self.event(to=[{"phone": [NUM]}], text="a")))
         self.assertIsNotNone(self.decide(self.event(to=12345, text="a")))            # other type
         self.assertIsNotNone(self.decide(self.event(to=[{"name": "x"}], text="a")))
+
+    # OG-2: a recipient object carries a recipient and, at most, a display name
+    def test_recipient_object_keys_outside_the_known_set_are_denied(self):
+        for extra in ({"cc": "+15550100999"}, {"bcc": ["+15550100999"]}, {"text": "x" * 1000},
+                      {"fallback": "+15550100999"}, {"media_url": "https://example.com/a.png"}):
+            with self.subTest(extra=extra):
+                reason = self.decide(self.event(to=[dict({"number": NUM}, **extra)], text="hi"))
+                self.assertIn("a recipient object carries a field the guard does not check", reason)
+                self.assertIn(next(iter(extra)), reason)
+                self.assertNotIn("0999", reason)
+        self.assertIsNone(self.decide(self.event(to=[{"number": NUM, "name": "Pat"}], text="hi")))
+        self.assertIsNone(self.decide(self.event(to={"phone": NUM, "name": "Pat"}, text="hi")))
+        self.assertIsNotNone(self.decide(self.event(to=[{"number": NUM, "name": {"cc": "x"}}], text="hi")))
+        for to in ([{"email": "owner@example.com", "cc": "evil@example.net"}],
+                   {"address": "owner@example.com", "bcc": ["evil@example.net"]}):
+            with self.subTest(to=to):
+                self.assertIn("does not check", self.decide(self.event(tool=MAIL_TOOL, to=to)))
+        self.assertIsNone(self.decide(self.event(tool=MAIL_TOOL, to=[{"email": "owner@example.com",
+                                                                      "name": "Owner"}])))
 
     def test_several_recipients_in_one_string_all_must_be_listed(self):
         self.assertIsNotNone(self.decide(self.event(to=NUM + ", +15550100999", text="a")))
@@ -242,6 +324,82 @@ class TestGuard(Base):
                 t += timedelta(hours=1, minutes=1)
         self.assertIn("day", self.send(self.event(to=NUM, text="a"), now=t + timedelta(hours=1)))
         self.assertIsNone(self.send(self.event(to=NUM, text="a"), now=NOW + timedelta(hours=30)))
+
+    # OG-1: the caps count texts, and every recipient entry in a call is one text
+    def test_rate_cap_counts_texts_not_calls(self):
+        self.policy(sms={"enabled": True, "numbers": [NUM, NUM2], "per_hour": 3})
+        reason = self.send(self.event(to=[NUM, NUM2, NUM, NUM2], text="a"))
+        self.assertIn("hour", reason)
+        self.assertIn("would send 4 more", reason)
+        self.assertEqual(self.recorded(), [])
+        # Repeats count, and so does every recipient field the rule names.
+        self.assertIn("hour", self.send(self.event(to=NUM, recipients=[NUM] * 3, text="a")))
+        self.assertIn("hour", self.send(self.event(to="%s, %s, %s; %s" % (NUM, NUM, NUM2, NUM), text="a")))
+        self.assertEqual(self.recorded(), [])
+        for i in range(3):
+            self.assertIsNone(self.send(self.event(to=[NUM], text="a"), now=NOW + timedelta(minutes=i)), i)
+        self.assertIn("hour", self.send(self.event(to=[NUM], text="a"), now=NOW + timedelta(minutes=5)))
+        self.assertEqual(len(self.recorded()), 3)
+
+    def test_one_call_records_one_entry_per_text(self):
+        self.policy(sms={"enabled": True, "numbers": [NUM, NUM2], "per_hour": 3})
+        self.assertIsNone(self.send(self.event(to=[NUM, NUM2], text="a")))
+        self.assertEqual(len(self.recorded()), 2)
+        self.assertIn("hour", self.send(self.event(to=[NUM, NUM2], text="a"), now=NOW + timedelta(minutes=1)))
+        self.assertIsNone(self.send(self.event(to=NUM, text="a"), now=NOW + timedelta(minutes=2)))
+        self.assertEqual(len(self.recorded()), 3)
+        self.assertIn("hour", self.send(self.event(to=NUM, text="a"), now=NOW + timedelta(minutes=3)))
+
+    def test_day_cap_counts_texts(self):
+        self.policy(sms={"enabled": True, "numbers": [NUM], "per_hour": 50, "per_day": 5})
+        self.assertIn("day", self.send(self.event(to=[NUM] * 6, text="a")))
+        self.assertIsNone(self.send(self.event(to=[NUM] * 5, text="a")))
+        self.assertIn("day", self.send(self.event(to=NUM, text="a"), now=NOW + timedelta(hours=2)))
+        self.assertEqual(len(self.recorded()), 5)
+
+    # OG-4 (a): the re-check under the lock is what stops two sessions both taking the last slot
+    def test_concurrent_sends_take_exactly_the_cap(self):
+        import threading
+        callers = 12
+        gate = threading.Barrier(callers, timeout=20)
+        real_lock = og._lock
+
+        def lock_after_everyone_checked(fd):
+            gate.wait()       # every caller has passed the unlocked check before any takes the lock
+            return real_lock(fd)
+        results = []
+
+        def one():
+            results.append(og.evaluate(self.event(to=NUM, text="a"), self.cfg, self.state, NOW))
+        with mock.patch.object(og, "_lock", lock_after_everyone_checked):
+            threads = [threading.Thread(target=one) for _ in range(callers)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(30)
+        self.assertEqual(len(results), callers)
+        self.assertEqual(sum(1 for r in results if r is None), 3, results)
+        self.assertTrue(all("hour" in r for r in results if r is not None), results)
+        self.assertEqual(len(self.recorded()), 3)
+
+    def test_concurrent_hook_processes_take_exactly_the_cap(self):
+        # The reviewer's shape: parallel hook processes against one state dir, a cap of 3.
+        path = os.path.join(self.top, "host.json")
+        with open(path, "w") as fh:
+            json.dump(self.cfg, fh)
+        os.chmod(path, 0o600)
+        cmd = [sys.executable, "-I", os.path.join(HERE, "..", "hooks", "outbound_guard.py"),
+               "--config", path, "--state-dir", self.state]
+        data = json.dumps(self.event(to=NUM, text="a")).encode()
+        procs = [subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=dict(os.environ)) for _ in range(8)]
+        outs = []
+        for p in procs:
+            with p:
+                out, _ = p.communicate(data, timeout=60)
+            outs.append(out)
+        self.assertEqual(sum(1 for o in outs if not o.strip()), 3, outs)
+        self.assertEqual(len(self.recorded()), 3)
 
     def test_denied_send_is_not_counted_and_state_is_private(self):
         for _ in range(5):
