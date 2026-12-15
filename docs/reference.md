@@ -18,13 +18,15 @@ unverified.
 
 - **One daemon per source**, however many profiles: a single GitHub poller serves `acme`,
   `globex`, and anything else in the config. Adding a client is config, not code.
-- **Nine sources**: `github`, `jira`, `bitbucket` (forge + tracker activity), `inbox` (agent-mail
+- **Ten sources**: `github`, `jira`, `bitbucket` (forge + tracker activity), `inbox` (agent-mail
   arrivals — per-inbox by nature, so each profile lists exactly the addresses its session
   answers for; the address IS the routing key), `schedule` (cron-style named wakes: digests,
   stale sweeps, SLA nudges — the one source that isn't reactive), `stalled` (below),
-  `advisories` (below), `status` (below), and `watchdog` (emits
+  `advisories` (below), `status` (below), `watchdog` (emits
   `error:` lines into an affected profile's log when a sibling source's watermark goes stale —
-  on a headless box nobody is staring at, silence must be a signal, not an assumption).
+  on a headless box nobody is staring at, silence must be a signal, not an assumption), and
+  `darkseat` (below: it mails the operator when a SEAT goes dark, which nothing written to that
+  seat's own logs can do).
 - **`advisories` watches the world for a profile's STACK**, not its work: a vulnerability newly
   published, or newly known to be exploited, in something the profile declares it runs
   (`vendors`, `ecosystems` with package globs, `keywords`; a profile with no `advisories` block
@@ -119,6 +121,35 @@ unverified.
   TLS is verified, a read is bounded at 30 s in all, and a redirect off https, a compressed answer,
   a body over 8 MiB and an XML DTD are refused. Trend Micro is not covered (its status page has no
   machine-readable feed). The operator's view: [systems/status.md](systems/status.md).
+- **`darkseat` mails the operator when a seat stops handling its wakes.** Every other warning lands
+  in the profile's own logs, which is the one place a dead seat never reads: a seat that is signed
+  out, crashed or blocked on a prompt can stay dark for hours while Watchtower queues its wakes and
+  tells nobody. Once a minute, for each profile with a `darkseat` block, the daemon takes the oldest
+  event `just unactioned` would list (it reads them through the same `wt_acted.read_unactioned`) and
+  its line's own `ts=`. At `after_minutes` (default 120) or older the profile is dark, and the daemon
+  POSTs one notice through the Inbox API to `to`, then a reminder every `renotify_minutes` (default
+  360) while it stays dark, and one recovery notice when nothing open is older than the threshold.
+  No Claude session is involved, so a host-wide sign-out cannot silence it. `ignore_sources` are not
+  counted; a profile with no acted cursor yet is not judged. Each notice is keyed
+  `wt-darkseat-<profile>-<onset>-<kind><n>` (the API's `Idempotency-Key`), built once and saved before
+  its first attempt, and every retry or restart sends the same bytes, so a retry is deduped by the
+  API (no answer, and a 409 `idempotency_in_flight`, keep the key). A notice is built again under a
+  new key when its key can no longer deliver: a 502 the API stored as `outcome: unknown` (it replays
+  that to every retry), a second 5xx on one key, `idempotency_conflict`, or a key in flight past 15
+  minutes; and a rebuild can send a notice twice, if the first did go out (a duplicate beats an alarm
+  that never fires). The episode advances only on a 2xx; three failed sends in a row are told once
+  per failing streak per episode as `error: darkseat: …` on the profile's own log; a 4xx or a 429
+  backs off (its `Retry-After` when it sends one) doubling to a 30-minute cap, and a 5xx doubling to a
+  15-minute cap, never giving up. A `Retry-After` is honoured as sent on a refusal, so a short one is
+  retried that soon; it is floored at 2 minutes on a 5xx and does not double, so a server that always
+  sends a short one gets a new key every 2 minutes after marked 502s, and every 4 minutes after
+  unmarked ones (each first gets its one same-key retry). The key resolves as `inbox_wake`'s does
+  (`darkseat.api_key`, the per-inbox key for `darkseat.inbox_id`, `inbox.api_key`), and
+  `darkseat.api_url` is used only with `darkseat.api_key`, so the inbox block's key never goes to
+  another URL; a placeholder parks the profile with no network call. A mail carries the source, type,
+  name and stamp of events, and counts, never their text. The state file is rewritten every cycle, so
+  the watchdog covers the daemon like any other source. The operator's view:
+  [darkseat.md](darkseat.md).
 - **`stalled` polls for the ABSENCE of change**: every other source emits on an event, so
   an artefact that is finished and merely waiting emits nothing and falls out of every round
   (a complete PR sat unmerged 16 days). Per profile it computes the stalled set — open PRs with a
@@ -563,6 +594,7 @@ type=status_incident src=github id=121bhnw0ptrb state=new impact=critical compon
 type=degraded   source=status sub=github detail=unreachable: … ts=…   (a status feed unread for 30 minutes; once per outage)
 error: sub-fetch reviews failing repeatedly (3 consecutive cycles) — last: gh api …/reviews failed: HTTP 404 ts=…
 error: watchdog: jira stale — watermark 47m old ts=…
+error: darkseat: dark notice to the operator not delivered after 3 attempts — last: HTTP 401; check darkseat.to, inbox_id and the api_key ts=…   (once per failing streak per episode; the notices themselves are mail, never lines)
 ```
 
 `type=degraded` is a **coverage** gap, not a liveness one: the daemon is healthy
@@ -774,7 +806,9 @@ Then:
    credentials. `advisories` reads public feeds: its GitHub advisories ride the same `gh` login,
    and an NVD API key (optional, top-level `advisories.nvd_api_key`) only raises NVD's rate limit.
    `status` reads public status pages and needs no credential (`just install status`; then a
-   `status` block per profile, [systems/status.md](systems/status.md)).
+   `status` block per profile, [systems/status.md](systems/status.md)). `darkseat` sends with an Inbox
+   API key that can send from its `inbox_id`: its own `api_key`, or the profile's inbox key
+   (`just install darkseat`; then a `darkseat` block per profile, [darkseat.md](darkseat.md)).
 3. Per-client PM session directories are instantiated from
    [templates/pm-project/](../templates/pm-project/) — its README carries the
    placeholder table, prerequisites, and the go-live acceptance test.
@@ -803,7 +837,8 @@ git -C <checkout> pull --ff-only origin main
 just test                       # before touching launchd, not after
 just install advisories         # once, on a host upgrading from before the advisories source
 just install status             # once, on a host upgrading from before the status source
-for s in github jira bitbucket inbox schedule watchdog stalled advisories status; do
+just install darkseat           # once, on a host upgrading from before the darkseat source
+for s in github jira bitbucket inbox schedule watchdog stalled advisories status darkseat; do
   launchctl kickstart -k "gui/$(id -u)/com.watchtower.$s"; done
 ```
 
@@ -814,10 +849,14 @@ tools resolve (`just install` bakes that shell's PATH into the plist, as above).
 The watchdog imports `status_wake.py` to decide whether a profile's `status` block is configured
 (the daemon's own validation, so the two agree), once, on first use, and keeps that copy until it
 restarts. A change to the status daemon therefore reaches the watchdog only when the watchdog is
-kickstarted too, which the loop above does.
+kickstarted too, which the loop above does. The same holds for `darkseat_wake.py`, which the
+watchdog imports to decide whether a `darkseat` block is configured and whether it is parked; and
+the darkseat daemon imports `hooks/wt_acted.py` and `hooks/stop_drain.py`, which `just fleet` does
+not compare, so a change to either hook reaches it only when it is kickstarted.
 
 Then verify in this order: every job has a fresh pid; `daemon-<source>.log` shows
-`resumed` for each source (a live pid is not a polling daemon); no `error:` lines in the
+`resumed` for each source (a live pid is not a polling daemon; `daemon-darkseat.log` says
+`state initialized` or `episode … resumed` per watched profile, or `parked: <why>`); no `error:` lines in the
 profile logs; and — the only step that proves the change rather than the deploy — a NEW
 event of the type the change added appears in the profile log. Roll back with
 `git checkout <old-sha>` and the same kickstart loop.
@@ -927,6 +966,9 @@ The always-on host is the intended 24/7 home for the PM sessions; a few things d
   tmux sessions back with `/pm-launch` from any session (or later a `@reboot`-style
   LaunchAgent for unattended recovery), and let the
   `watchdog` + first `schedule` wake of the day prove the world came back whole.
+- **A seat that is signed out, crashed or stuck on a prompt cannot read its own warnings**: give
+  each seat's profile a `darkseat` block, so the operator is mailed when its wakes go unhandled
+  ([darkseat.md](darkseat.md)).
 - **One-time interactive setups** (claude.ai login, `gh auth login`, Atlassian invite
   acceptance, `xcode-select --install` for `/usr/bin/python3`) happen once over Screen
   Sharing/SSH port-forward; everything after runs on tokens. Run `just install` from a

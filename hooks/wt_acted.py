@@ -90,6 +90,19 @@ def _open(view):
     return out
 
 
+def read_unactioned(log_dir, state_root, profile):
+    """``(cursor, cstate, view, shown)``: ONE read of the cursor and of each log, and what is open in it.
+
+    What ``--list`` prints, and what the darkseat daemon (``daemons/darkseat_wake.py``) measures a seat
+    by, so the alarm and the listing a seat clears from cannot disagree about what is unactioned.
+    ``cstate`` is ``read_cursor``'s: ``missing`` | ``ok`` | ``unreadable``; an unreadable cursor reads
+    as empty, so everything in the logs is open, exactly as the listing shows it. Reads only.
+    """
+    cursor, cstate = stop_drain.read_cursor(state_root, profile)
+    view = stop_drain.read_view(log_dir, profile, cursor)
+    return cursor, cstate, view, _open(view)
+
+
 def _clears(events, profile):
     """``just acted <p> <source> <n>`` per source, through the last of ``events`` — exactly those."""
     return ["just acted %s %s %d" % (profile, name, events[name][-1].index)
@@ -276,10 +289,8 @@ def _list(args, profile, actor, busy=None):
     without the lock — and an unrecorded listing makes a blanket act refuse,
     which is the safe side.
     """
-    cursor, cstate = stop_drain.read_cursor(args.state_root, profile)
+    cursor, cstate, view, shown = read_unactioned(args.log_dir, args.state_root, profile)
     status = stop_drain.ownership(cursor, actor)
-    view = stop_drain.read_view(args.log_dir, profile, cursor)
-    shown = _open(view)
     try:
         # Out of the process BEFORE it is recorded as shown (codex on f58b31c): into
         # a pipe, print only fills a buffer, and a reader that had gone would leave

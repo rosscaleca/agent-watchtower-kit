@@ -28,6 +28,7 @@ EMITTERS = (
     ("schedule_wake", "schedule"),
     ("advisories_wake", "advisories"),
     ("status_wake", "status"),
+    ("darkseat_wake", "darkseat"),
 )
 
 

@@ -15,7 +15,7 @@ its profile's logs. This skill does the session half.
 ## Steps
 
 1. **Resolve the profile.** Read `~/.config/watchtower/config.json`; confirm the requested
-   profile exists and note which sources (`github`, `jira`, `bitbucket`, `stalled`, `advisories`, `status`) it configures. If the
+   profile exists and note which sources (`github`, `jira`, `bitbucket`, `stalled`, `advisories`, `status`, `darkseat`) it configures. If the
    argument is missing, infer from the session's project context and say which you picked.
 
 2. **Verify the daemons** (don't arm tails onto dead pipes):
@@ -43,9 +43,12 @@ its profile's logs. This skill does the session half.
    tail -n 0 -F ~/Library/Logs/watchtower/<profile>-stalled.log   | grep -E --line-buffered '^type=|^error:'
    tail -n 0 -F ~/Library/Logs/watchtower/<profile>-advisories.log | grep -E --line-buffered '^type=|^error:'
    tail -n 0 -F ~/Library/Logs/watchtower/<profile>-status.log    | grep -E --line-buffered '^type=|^error:'
+   tail -n 0 -F ~/Library/Logs/watchtower/<profile>-darkseat.log  | grep -E --line-buffered '^type=|^error:'
    ```
    Only arm sources the profile actually configures; a tail on a never-written file is harmless
-   but pointless. `just arm <profile>` prints these ready to copy.
+   but pointless. `just arm <profile>` prints these ready to copy. `darkseat` mails the operator
+   when this seat leaves its wakes unhandled; its log carries only `error: darkseat:` lines (a
+   notice it could not deliver), so tell the operator about any you see.
 
 5. **Confirm to the user** what is now watched and what is deliberately not (see semantics).
 
