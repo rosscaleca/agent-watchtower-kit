@@ -162,6 +162,10 @@ def preview_problem(seat, preview, log_path):
              % tempfile.gettempdir())
     if os.path.islink(preview):
         return "the path is a symlink; write the preview to %s" % where
+    if os.path.isdir(preview):
+        return "the path is a directory; name a file in %s" % where
+    if os.path.exists(preview) and not os.path.isfile(preview):
+        return "the path is not a regular file; write the preview to %s" % where
     if os.path.exists(preview):
         # A file with a second name (a hard link) may be one the guards rely on, under another
         # name: never write through one, and never over any file in context/.
@@ -394,8 +398,10 @@ def run(spec_path, seat, preview):
         # Fixed like the body, so the subject cannot echo the request back.
         _refuse("an ack to a correspondent must have the subject %r exactly" % (prefix + ACK_SUBJECT))
 
-    if preview:                                                      # 7
-        problem = preview_problem(seat, preview, log_path)
+    if preview is not None:                                          # 7
+        # An empty --preview (an unset shell variable, say) still asked for a preview, never a send.
+        problem = ("the path is empty; nothing was sent" if not preview.strip()
+                   else preview_problem(seat, preview, log_path))
         if problem:
             _refuse("--preview: %s" % problem)
         with open(preview, "w", encoding="utf-8", errors="backslashreplace") as f:

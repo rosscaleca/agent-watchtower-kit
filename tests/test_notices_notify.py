@@ -359,16 +359,19 @@ class Refusals(NotifyCase):
 
     # A misspelt or wrong-typed key in notices.json is refused, never silently ignored
     def test_unknown_notices_key_refused_and_named(self):
-        for key in ("leak_word", "Leak_Words", "always_cc", "sms", "signatrue"):
-            with self.subTest(key=key):
-                cfg = dict(self.cfg)
-                cfg[key] = ["watchtower"]
-                self.write_json("notices.json", cfg)
-                rc, o = self.run_notify(self.spec())
-                self.assertEqual(rc, 2, o)
-                self.assertIn("notices.json", o)
-                self.assertIn(repr(key), o)
+        # A comment key is no exception: every send and every preview is refused until it goes.
+        for key in ("leak_word", "Leak_Words", "always_cc", "sms", "signatrue", "_comment"):
+            for extra in ((), ("--preview", os.path.join(self.seat, "p.html"))):
+                with self.subTest(key=key, preview=bool(extra)):
+                    cfg = dict(self.cfg)
+                    cfg[key] = ["watchtower"]
+                    self.write_json("notices.json", cfg)
+                    rc, o = self.run_notify(self.spec(), *extra)
+                    self.assertEqual(rc, 2, o)
+                    self.assertIn("notices.json", o)
+                    self.assertIn(repr(key), o)
         self.assertEqual(self.call_count(), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "p.html")))
 
     def test_wrong_typed_leak_settings_refused_for_every_audience(self):
         for key, value in (("leak_words", "watchtower"), ("leak_patterns", r"ACME-INT-\d+"),
@@ -529,6 +532,40 @@ class SpecShape(NotifyCase):
         self.assertEqual(rc, 2, o)
         with open(os.path.join(other, "a.html")) as f:
             self.assertEqual(f.read(), "x")
+
+    # An empty --preview (an unset shell variable) asked for a preview: it is refused, never sent
+    def test_an_empty_preview_path_is_refused_and_nothing_is_sent(self):
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                rc, o = self.run_notify(self.spec(), "--preview", value)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview: the path is empty"), o)
+                self.assertEqual(self.call_count(), 0)
+                self.assertFalse(os.path.exists(os.path.join(self.seat, "reports", "mail.tsv")))
+        # The same through the command line, as a shell would pass "$UNSET".
+        p = os.path.join(self.seat, "spec.json")
+        proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "..", "notices", "notify.py"), p,
+                               "--seat", self.seat, "--preview", ""], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("the path is empty", proc.stdout)
+        self.assertEqual(self.call_count(), 0)
+
+    def test_a_preview_to_a_directory_says_so(self):
+        reports = os.path.join(self.seat, "reports")
+        os.makedirs(os.path.join(reports, "sub"))
+        for target in (reports, os.path.join(reports, "sub")):
+            with self.subTest(target=target):
+                rc, o = self.run_notify(self.spec(), "--preview", target)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview: the path is a directory"), o)
+                self.assertNotIn("hard link", o)
+        self.assertEqual(self.call_count(), 0)
+        # A named pipe would block the write until a reader comes: refused as no regular file.
+        fifo = os.path.join(reports, "p.html")
+        os.mkfifo(fifo)
+        rc, o = self.run_notify(self.spec(), "--preview", fifo)
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview: the path is not a regular file"), o)
 
     def test_preview_never_writes_into_context_by_another_spelling(self):
         ctx = os.path.join(self.seat, "CONTEXT")
