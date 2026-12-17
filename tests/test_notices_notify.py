@@ -885,6 +885,26 @@ class Audiences(NotifyCase):
         self.assertEqual(rc, 2, o)
         self.assertEqual(self.call_count(), 0)
 
+    def test_a_numbered_title_that_starts_with_a_date_and_a_count_is_sent(self):
+        # The renderer numbers actions and findings ("1. 2026-12-03 412 sign-ins"): the "1." is
+        # not a number right before the date, so the client copy is sent.
+        title = "2026-12-03 412 sign-ins"
+        for n, kw in enumerate(({"actions": [title]},
+                                {"findings": [{"severity": "low", "title": title, "detail": "From the sign-in log."}]})):
+            with self.subTest(kw=sorted(kw)):
+                before = self.call_count()
+                rc, o = self.run_notify(self.spec(client_id="c-date-%d" % n, subject="Acme: Notice",
+                                                  to=["security@acme.example"], **kw))
+                self.assertEqual(rc, 0, o)
+                self.assertEqual(self.call_count(), before + 1)
+                self.assertIn("1. " + title if "actions" in kw else "1. [low] " + title,
+                              self.last_call()["args"]["text"])
+        # A number right before the date still joins it, and the copy is refused.
+        before = self.call_count()
+        rc, o = self.run_notify(self.client_spec(actions=["555 2026-12-03 sign-ins"]))
+        self.assertEqual(rc, 2, o)
+        self.assertEqual(self.call_count(), before)
+
     def test_leak_in_href_refused(self):
         sec = [{"heading": "H", "table": {"columns": ["a"], "rows": [[{"text": "go", "href": "https://10.0.0.5/admin"}]]}}]
         rc, o = self.run_notify(self.client_spec(sections=sec))

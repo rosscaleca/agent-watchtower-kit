@@ -72,6 +72,8 @@ Top to bottom, which is the order `render.py` draws the spec's fields:
 
 A copy for the client leaves the notice ids out, in `meta` and the footer alike: an id's 8-digit date is a long number, which the client leak check refuses.
 
+In a copy for the client, write a date with at most one count after it, and nothing that reads as more digits: `2026-12-03 412 sign-ins` and `1. 2026-12-03 412 sign-ins` pass, but `2026-12-03 24/24 checks ran` and `2026-11-20 - 2026-12-03 (14 days)` are refused as phone numbers. Write `24 of 24 checks` and `2026-11-20 to 2026-12-03`, and put commas between counts (`12, 15, 19, 14, 20`).
+
 ## The report
 
 The digest's sections, always in this order:

@@ -260,6 +260,12 @@ class PhoneTests(unittest.TestCase):
         "03-12-2026 412 sign-ins", "12-03-2026 412 sign-ins", "Sign-ins: 2026-12-03 412, 2026-12-04 377.",
         "On 2026-12-03 12 checks; 2026-12-04 9 checks.", "2026-12-03 12.5 hours", "12, 15, 19, 14, 20",
         "Daily counts: 12 15 9 14 20 11 (all fine)", "Counts: 12 15 19 14 7 3",
+        # A numbered line: the dot ends the "1", so it is not a number right before the date.
+        "1. 2026-12-03 412 sign-ins", "12. 2026-12-03 9 checks",
+        # Day first, and a four-digit count after a date.
+        "31-12-2026 412 sign-ins", "2026-12-03 1412 sign-ins",
+        # What docs/notices.md tells an author to write instead of the two refused below.
+        "2026-12-03 24 of 24 checks ran", "2026-11-20 to 2026-12-03 (14 days)",
     )
 
     # Fail closed: a date with a number right before it, or more than one group after it, stays
@@ -274,6 +280,14 @@ class PhoneTests(unittest.TestCase):
         "55 50 10 01 23": "phone number", "Call 55 50 10 01 23 today": "phone number",
         "12 15 19 14 20": "phone number", "scores 10 20 30 40 50 60": "phone number",
         "9 55 50 10 01 23": "phone number",
+        # Five pairs that start inside a list: the search goes on after the list's first segment.
+        "3 4 55 50 10 01 23": "phone number", "Seats: 2 1 01 99 00 12 34": "phone number",
+        "3-4 55 50 10 01 23": "phone number", "3 4 5 55 50 10 01 23": "card number",
+        # A bracket, a slash or a hyphen before a date joins the number before it.
+        "(555) 2026-12-03": "phone number", "555 (2026-12-03)": "phone number",
+        "555/2026-12-03 412": "phone number", "555 - 2026-12-03": "phone number",
+        # Refused as docs/notices.md says: "24 of 24" and "to" pass instead.
+        "2026-12-03 24/24 checks ran": "phone number", "2026-11-20 - 2026-12-03 (14 days)": "phone number",
     }
 
     def test_digits_that_cross_a_date_or_stand_in_pairs_are_refused(self):
@@ -287,6 +301,9 @@ class PhoneTests(unittest.TestCase):
                 self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
         # A phone number after a date is still masked and found, with the date left as it is.
         self.assertEqual(mask.mask_text("2026-12-04 555-010-0123 called"), "2026-12-04 …0123 called")
+        # Pairs that start inside a list: the number starts at the list's second segment.
+        self.assertEqual(mask.mask_text("3 4 55 50 10 01 23"), "3 …0123")
+        self.assertEqual(mask.mask_text("Seats: 2 1 01 99 00 12 34"), "Seats: 2 …1234")
 
     def test_a_date_or_a_list_of_counts_is_no_phone_number(self):
         from notices import guard
@@ -391,6 +408,9 @@ class PhoneTests(unittest.TestCase):
         "call +1 555 0100 123 45 now": "call [number] 45 now",
         "+44 20 7946 0958 3 replies": "[number] 3 replies",
         "555-010-0123 7 texts": "[number] 7 texts",
+        # A "+" number is whole even when written in pairs with a one-digit group: the search goes
+        # on after it, never from inside it, so the counts after it stay counts.
+        "+1 55 5 01 00 1 23 45 67 texts": "[number] 45 67 texts",
     }
 
     def test_a_count_after_a_phone_number_stays_outside_it(self):

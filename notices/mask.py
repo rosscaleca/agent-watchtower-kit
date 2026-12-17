@@ -33,9 +33,10 @@ _NUMBER = re.compile(r"\d+")
 #   * A date segment (2026-12-03, 03-12-2026: hyphens, a year from 1900 to 2099, a month from 01
 #     to 12, a day from 01 to 31, no "+" in front) that stands alone is a chain of its own, so
 #     "On 2026-12-03 12 checks ran" holds no phone number. It stands alone only when no digit sits
-#     right before it (with only spaces, hyphens, dots, slashes or brackets between) and at most
-#     one group of one to four digits follows it in its chain, a group that ends the number (no
-#     ".", ":" or "/" glues another digit to it). Any other date stays in its chain, fail closed:
+#     right before it (with only spaces, hyphens, slashes or brackets between; a dot ends what
+#     comes before, so a numbered line "1. 2026-12-03 412 sign-ins" is fine) and at most one group
+#     of one to four digits follows it in its chain, a group that ends the number (no ".", ":" or
+#     "/" glues another digit to it). Any other date stays in its chain, fail closed:
 #     "2026-12-03 555 0123" and "555 2026-12-03" are read with the date.
 #   * A card-like number is a run of two or more groups of three or more digits each, 13 or more
 #     digits in all, with no leading "+" (up to 15 digits with one is a phone number): masked whole.
@@ -51,6 +52,8 @@ _NUMBER = re.compile(r"\d+")
 #     "+" and no segment of three or more digits is a list of counts, not a phone number, only when
 #     a one-digit group breaks every row of two-digit groups in it before five ("12 15 9 14 20 11");
 #     five two-digit groups in a row ("55 50 10 01 23", "12 15 19 14 20") read as a phone number.
+#     After a list the search goes on from its second segment, so a number that starts inside it
+#     is still found ("3 4 55 50 10 01 23").
 #   * A window with no "+" that the rest of its run takes to 13 or more digits is card-like to the
 #     end of the run ("1 23 45 67 89 01 23"); a date or a time before it stays outside.
 #   * Where a card-like number and a phone window overlap, the two together are masked whole.
@@ -63,7 +66,7 @@ _RUNS_IN = re.compile(r"\d[ ()\-]{1,3}\Z")
 _MASKED_EMAIL_REST = re.compile(r"\*\*\*@[^\s@]+\.[^\s@.]+")
 _YEAR, _MONTH, _DAY = r"(?:19|20)\d\d", r"(?:0[1-9]|1[0-2])", r"(?:0[1-9]|[12]\d|3[01])"
 _DATE = re.compile(r"{y}-{m}-{d}|{m}-{d}-{y}|{d}-{m}-{y}".format(y=_YEAR, m=_MONTH, d=_DAY))
-_BEFORE_DATE = frozenset(" -./()")
+_BEFORE_DATE = frozenset(" -/()")   # not ".": "1. 2026-12-03 412 sign-ins" is a numbered line
 _LIST_PAIRS = 5   # this many two-digit groups in a row make 10 digits: a phone number, not a list
 _PHONE_DIGITS = (10, 15)
 _CARD_MIN_DIGITS = 13
@@ -218,7 +221,7 @@ def _is_date(s: str, seg: list) -> bool:
 
 def _stands_alone(s: str, segs: list, k: int) -> bool:
     """Whether the date segment ``segs[k]`` stands alone: no digit right before it, with only
-    spaces, hyphens, dots, slashes or brackets between, and after it in its chain at most one group
+    spaces, hyphens, slashes or brackets between, and after it in its chain at most one group
     of one to four digits, one that ends the number. Anything else keeps the date in its chain, so
     no 10 to 15 digit number that crosses it is hidden."""
     i = segs[k][0].start()
@@ -378,7 +381,9 @@ def _phone_windows(s: str) -> list:
                 out.append((start, segs[j][-1].end(), plus, len(groups), n,
                             max(len(m.group()) for m in groups), listed, rest[j + 1],
                             segs[-1][-1].end()))
-                i = j + 1
+                # A list is no number, so a number may start inside it ("3 4 55 50 10 01 23"):
+                # after one, look again from the next segment, not past the whole window.
+                i = i + 1 if listed and not plus else j + 1
             else:
                 i += 1
     return out
