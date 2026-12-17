@@ -31,8 +31,12 @@ _NUMBER = re.compile(r"\d+")
 # to three spaces, hyphens or parentheses sit between them (never a dot, a colon or a letter), and a
 # chain splits into SEGMENTS at each gap that holds a space.
 #   * A date segment (2026-12-03, 03-12-2026: hyphens, a year from 1900 to 2099, a month from 01
-#     to 12, a day from 01 to 31, no "+" in front) is a chain of its own: it never joins the digits
-#     before or after it, so "On 2026-12-03 12 checks ran" holds no phone number.
+#     to 12, a day from 01 to 31, no "+" in front) that stands alone is a chain of its own, so
+#     "On 2026-12-03 12 checks ran" holds no phone number. It stands alone only when no digit sits
+#     right before it (with only spaces, hyphens, dots, slashes or brackets between) and at most
+#     one group of one to four digits follows it in its chain, a group that ends the number (no
+#     ".", ":" or "/" glues another digit to it). Any other date stays in its chain, fail closed:
+#     "2026-12-03 555 0123" and "555 2026-12-03" are read with the date.
 #   * A card-like number is a run of two or more groups of three or more digits each, 13 or more
 #     digits in all, with no leading "+" (up to 15 digits with one is a phone number): masked whole.
 #     Groups of one or two digits break it, so a date next to it is never part of it.
@@ -43,8 +47,10 @@ _NUMBER = re.compile(r"\d+")
 #     at the first segment that brings it to 10 digits, with a leading "+" or without, so a count
 #     after a complete number stays out of it ("+1 555 010 0123 12 texts"). With a leading "+" it
 #     is a phone number at 10 to 15 digits; without, at 10 to 12, and needs more than one group (one
-#     bare group is a long number) and a segment of three or more digits ("12 15 9 14 20 11" is a
-#     list); 13 to 15 digits without a "+" are card-like.
+#     bare group is a long number); 13 to 15 digits without a "+" are card-like. A window with no
+#     "+" and no segment of three or more digits is a list of counts, not a phone number, only when
+#     a one-digit group breaks every row of two-digit groups in it before five ("12 15 9 14 20 11");
+#     five two-digit groups in a row ("55 50 10 01 23", "12 15 19 14 20") read as a phone number.
 #   * A window with no "+" that the rest of its run takes to 13 or more digits is card-like to the
 #     end of the run ("1 23 45 67 89 01 23"); a date or a time before it stays outside.
 #   * Where a card-like number and a phone window overlap, the two together are masked whole.
@@ -57,6 +63,8 @@ _RUNS_IN = re.compile(r"\d[ ()\-]{1,3}\Z")
 _MASKED_EMAIL_REST = re.compile(r"\*\*\*@[^\s@]+\.[^\s@.]+")
 _YEAR, _MONTH, _DAY = r"(?:19|20)\d\d", r"(?:0[1-9]|1[0-2])", r"(?:0[1-9]|[12]\d|3[01])"
 _DATE = re.compile(r"{y}-{m}-{d}|{m}-{d}-{y}|{d}-{m}-{y}".format(y=_YEAR, m=_MONTH, d=_DAY))
+_BEFORE_DATE = frozenset(" -./()")
+_LIST_PAIRS = 5   # this many two-digit groups in a row make 10 digits: a phone number, not a list
 _PHONE_DIGITS = (10, 15)
 _CARD_MIN_DIGITS = 13
 
@@ -208,11 +216,35 @@ def _is_date(s: str, seg: list) -> bool:
     return bool(_DATE.fullmatch(s, a, b)) and s[a - 1:a] != "+"
 
 
+def _stands_alone(s: str, segs: list, k: int) -> bool:
+    """Whether the date segment ``segs[k]`` stands alone: no digit right before it, with only
+    spaces, hyphens, dots, slashes or brackets between, and after it in its chain at most one group
+    of one to four digits, one that ends the number. Anything else keeps the date in its chain, so
+    no 10 to 15 digit number that crosses it is hidden."""
+    i = segs[k][0].start()
+    while i > 0 and s[i - 1] in _BEFORE_DATE:
+        i -= 1
+    if i > 0 and s[i - 1].isdigit():
+        return False
+    after = []
+    for seg in segs[k + 1:]:
+        after += seg
+        if len(after) > 1:
+            return False
+    if not after:
+        return True
+    if len(after[0].group()) > 4:
+        return False
+    j = after[0].end()
+    return not (j + 1 < len(s) and s[j] in ".:/" and s[j + 1].isdigit())
+
+
 def _split_at_dates(s: str, chain: list) -> list:
-    """``chain`` cut so that each date segment is a chain of its own."""
+    """``chain`` cut so that each date segment that stands alone is a chain of its own."""
+    segs = _segments(s, chain)
     out, cur = [], []
-    for seg in _segments(s, chain):
-        if _is_date(s, seg):
+    for k, seg in enumerate(segs):
+        if _is_date(s, seg) and _stands_alone(s, segs, k):
             out += [cur, seg] if cur else [seg]
             cur = []
         else:
@@ -295,11 +327,21 @@ def _card_spans(s: str) -> list:
     return out
 
 
+def _pair_row(groups: list) -> int:
+    """The most two-digit groups that stand in a row in ``groups``."""
+    best = run = 0
+    for m in groups:
+        run = run + 1 if len(m.group()) == 2 else 0
+        best = max(best, run)
+    return best
+
+
 def _phone_windows(s: str) -> list:
-    """``(start, end, plus, groups, digits, widest group, widest segment, digits after, chain end)``
-    of each window of 10 to 15 digits, left to right; at each segment the shortest window that may
-    end there is taken, after a leading "+" too, so a number that follows a complete one is no
-    part of it. "Digits after" counts the rest of its chain."""
+    """``(start, end, plus, groups, digits, widest group, list, digits after, chain end)`` of each
+    window of 10 to 15 digits, left to right; at each segment the shortest window that may end
+    there is taken, after a leading "+" too, so a number that follows a complete one is no part of
+    it. "List" is true for a row of one- and two-digit numbers that a one-digit group breaks before
+    five two-digit groups stand in a row. "Digits after" counts the rest of its chain."""
     out = []
     for chain in _chains(s):
         segs = _segments(s, chain)
@@ -332,8 +374,9 @@ def _phone_windows(s: str) -> list:
             if taken is not None:
                 j, n = taken
                 groups = [m for seg in segs[i:j + 1] for m in seg]
+                listed = max(sizes[i:j + 1]) < 3 and _pair_row(groups) < _LIST_PAIRS
                 out.append((start, segs[j][-1].end(), plus, len(groups), n,
-                            max(len(m.group()) for m in groups), max(sizes[i:j + 1]), rest[j + 1],
+                            max(len(m.group()) for m in groups), listed, rest[j + 1],
                             segs[-1][-1].end()))
                 i = j + 1
             else:
@@ -347,13 +390,13 @@ def _number_spans(s: str) -> list:
     bare group, left to ``mask_numbers``). Card-like numbers are found first; a phone window that
     overlaps one is merged into it, and the union is a card."""
     spans = [(a, b, "card", 0) for a, b in _card_spans(s)]
-    for a, b, plus, groups, n, widest, widest_seg, after, chain_end in _phone_windows(s):
+    for a, b, plus, groups, n, widest, listed, after, chain_end in _phone_windows(s):
         if not plus and (groups > 1 or after) and n + after >= _CARD_MIN_DIGITS:
             # The window and the rest of its run make 13 or more digits: card-like to the end.
             spans.append((a, chain_end, "card", widest))
             continue
-        if not plus and widest_seg < 3:
-            continue                       # one- and two-digit numbers in a row are a list
+        if not plus and listed:
+            continue                       # a list of counts ("12 15 9 14 20 11")
         # Past the lines above, a grouped window with no "+" holds 10 to 12 digits: a phone number.
         kind = "phone" if plus or groups > 1 else "number"
         spans.append((a, b, kind, widest))

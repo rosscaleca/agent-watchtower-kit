@@ -159,9 +159,13 @@ class GuardTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(guard.leak_findings(text, {}), [])
                 self.assertTrue(self.check(["security@acme.example"], "findings", text=text).ok)
-        r = self.check(["security@acme.example"], "findings", text="+1 555 010 0123 12 texts")
-        self.assertFalse(r.ok)
-        self.assertIn("client text contains phone number", r.reasons)
+        # Fail closed: a number in pairs, more than one group after a date, or one right before it.
+        for text in ("+1 555 010 0123 12 texts", "Call 55 50 10 01 23 today", "12 15 19 14 20",
+                     "2026-12-03 555 0123", "555 2026-12-03"):
+            with self.subTest(text=text):
+                r = self.check(["security@acme.example"], "findings", text=text)
+                self.assertFalse(r.ok)
+                self.assertTrue(any(x.startswith("client text contains") for x in r.reasons), r.reasons)
 
     # A word that starts or ends with punctuation still matches as a whole word
     def test_leak_words_with_edge_punctuation_match(self):

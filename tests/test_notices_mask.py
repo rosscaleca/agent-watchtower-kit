@@ -240,9 +240,6 @@ class PhoneTests(unittest.TestCase):
         "v1.2 555-010-0123": "v1.2 \u20260123",
         "2026-12-04T10:00:00Z +1 (555) 010-0124 replied": "2026-12-04T10:00:00Z \u20260124 replied",
         "16:05:29 (555) 010-0123": "16:05:29 \u20260123",
-        "03-12-2026 555-010-0123 called": "03-12-2026 \u20260123 called",
-        "2026-12-03 (555) 010-0123": "2026-12-03 \u20260123",
-        "2026-12-03 555 010 0123": "2026-12-03 \u20260123",
     }
 
     def test_a_number_in_front_does_not_hide_a_phone_number(self):
@@ -255,13 +252,41 @@ class PhoneTests(unittest.TestCase):
                 self.assertIn("phone number", guard.leak_findings(s, {}))
                 self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
 
-    # A date never joins the digits next to it, and a row of one- and two-digit numbers is a list:
-    # neither is a phone number, so the text passes and mask_text leaves it as it is.
+    # A date that stands alone never joins the digit next to it, and a row of one- and two-digit
+    # numbers that a one-digit number breaks is a list: neither is a phone number, so the text passes
+    # and mask_text leaves it as it is. Counts written with commas never join at all.
     NOT_A_NUMBER = (
         "On 2026-12-03 12 checks ran and all passed.", "2026-12-03 412 sign-ins", "12 15 9 14 20 11",
-        "12 2026-12-03", "03-12-2026 412 sign-ins", "12-03-2026 412 sign-ins", "1999-01-31 555 0100",
-        "2026-12-01 9 2026-12-07 14", "scores 10 20 30 40 50 60", "On 2026-12-03 12 15 9 14 20 11 ran",
+        "03-12-2026 412 sign-ins", "12-03-2026 412 sign-ins", "Sign-ins: 2026-12-03 412, 2026-12-04 377.",
+        "On 2026-12-03 12 checks; 2026-12-04 9 checks.", "2026-12-03 12.5 hours", "12, 15, 19, 14, 20",
+        "Daily counts: 12 15 9 14 20 11 (all fine)", "Counts: 12 15 19 14 7 3",
     )
+
+    # Fail closed: a date with a number right before it, or more than one group after it, stays
+    # with those digits, and five two-digit numbers in a row read as a phone number (one written in
+    # pairs). The author rephrases: commas between counts, or words between a date and its numbers.
+    CROSSES_A_DATE_OR_PAIRED = {
+        "2026-12-03 555 0123": "card number", "555 2026-12-03": "phone number",
+        "12 2026-12-03": "phone number", "1999-01-31 555 0100": "card number",
+        "2026-12-01 9 2026-12-07 14": "phone number", "On 2026-12-03 12 15 9 14 20 11 ran": "card number",
+        "2026-12-03 412/555": "phone number", "03-12-2026 555-010-0123 called": "card number",
+        "2026-12-03 (555) 010-0123": "card number", "2026-12-03 55501 ok": "card number",
+        "55 50 10 01 23": "phone number", "Call 55 50 10 01 23 today": "phone number",
+        "12 15 19 14 20": "phone number", "scores 10 20 30 40 50 60": "phone number",
+        "9 55 50 10 01 23": "phone number",
+    }
+
+    def test_digits_that_cross_a_date_or_stand_in_pairs_are_refused(self):
+        from notices import guard
+        for s, kind in self.CROSSES_A_DATE_OR_PAIRED.items():
+            with self.subTest(s=s):
+                self.assertEqual(mask.leak_kinds(s), [kind])
+                self.assertIn(kind, guard.leak_findings(s, {}))
+                self.assertTrue(mask.check_snapshot({"a": s}))
+                self.assertNotEqual(mask.mask_text(s), s)
+                self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
+        # A phone number after a date is still masked and found, with the date left as it is.
+        self.assertEqual(mask.mask_text("2026-12-04 555-010-0123 called"), "2026-12-04 …0123 called")
 
     def test_a_date_or_a_list_of_counts_is_no_phone_number(self):
         from notices import guard
@@ -281,9 +306,10 @@ class PhoneTests(unittest.TestCase):
             with self.subTest(s=s):
                 self.assertEqual(mask.mask_text(s), want)
                 self.assertIn("phone number", guard.leak_findings(s, {}))
-        # A list needs no "+" and no segment of three or more digits: with either it is a number.
+        # A list needs no "+", no segment of three or more digits and a one-digit number at least
+        # every five: without any of those it is a number.
         for s, want in (("+1 55 50 10 01 23", "…0123"), ("555 01 00 12 34", "…1234"),
-                        ("55-50-10-01-23", "…0123")):
+                        ("55-50-10-01-23", "…0123"), ("55 50 10 01 23", "…0123")):
             with self.subTest(s=s):
                 self.assertEqual(mask.mask_text(s), want)
                 self.assertEqual(mask.leak_kinds(s), ["phone number"])
@@ -382,7 +408,7 @@ class PhoneTests(unittest.TestCase):
         # "…0123" counts as masked only where no digit follows it, so a phone number that more digits
         # follow on the line is masked whole, in one pass of mask_phones as in mask_text.
         self.assertEqual(mask.mask_text("555-010-0123 10:00"), "[number] 10:00")
-        self.assertEqual(mask.mask_phones("+1 55 50 10 00 55 50 10 00 55 50"), "[number] 50 10 00 55 50")
+        self.assertEqual(mask.mask_phones("+1 55 50 10 00 55 50 10 00 55 50"), "[number] …5550")
         self.assertEqual(mask.mask_phones("+1 555 010 0123 12 texts"), "[number] 12 texts")
 
     def test_text_that_mimics_masked_output_is_still_detected(self):
@@ -416,7 +442,8 @@ class PhoneTests(unittest.TestCase):
 
     def test_long_runs_stay_fast(self):
         import time
-        for src in ("1 " * 200000 + "x", "1-" * 200000 + ".5", "(1) " * 100000):
+        for src in ("1 " * 200000 + "x", "1-" * 200000 + ".5", "(1) " * 100000,
+                    "2026-12-03 " * 40000, "2026-12-03 12 " * 30000, " " * 200000 + "2026-12-03 12"):
             t0 = time.time()
             mask.mask_text(src)
             mask.check_snapshot({"a": src})
