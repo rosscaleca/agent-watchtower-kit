@@ -240,6 +240,9 @@ class PhoneTests(unittest.TestCase):
         "v1.2 555-010-0123": "v1.2 \u20260123",
         "2026-12-04T10:00:00Z +1 (555) 010-0124 replied": "2026-12-04T10:00:00Z \u20260124 replied",
         "16:05:29 (555) 010-0123": "16:05:29 \u20260123",
+        "03-12-2026 555-010-0123 called": "03-12-2026 \u20260123 called",
+        "2026-12-03 (555) 010-0123": "2026-12-03 \u20260123",
+        "2026-12-03 555 010 0123": "2026-12-03 \u20260123",
     }
 
     def test_a_number_in_front_does_not_hide_a_phone_number(self):
@@ -251,6 +254,41 @@ class PhoneTests(unittest.TestCase):
                 self.assertIn("a: raw phone", mask.check_snapshot({"a": s}))
                 self.assertIn("phone number", guard.leak_findings(s, {}))
                 self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
+
+    # A date never joins the digits next to it, and a row of one- and two-digit numbers is a list:
+    # neither is a phone number, so the text passes and mask_text leaves it as it is.
+    NOT_A_NUMBER = (
+        "On 2026-12-03 12 checks ran and all passed.", "2026-12-03 412 sign-ins", "12 15 9 14 20 11",
+        "12 2026-12-03", "03-12-2026 412 sign-ins", "12-03-2026 412 sign-ins", "1999-01-31 555 0100",
+        "2026-12-01 9 2026-12-07 14", "scores 10 20 30 40 50 60", "On 2026-12-03 12 15 9 14 20 11 ran",
+    )
+
+    def test_a_date_or_a_list_of_counts_is_no_phone_number(self):
+        from notices import guard
+        for s in self.NOT_A_NUMBER:
+            with self.subTest(s=s):
+                self.assertEqual(mask.mask_text(s), s)
+                self.assertEqual(mask.leak_kinds(s), [])
+                self.assertEqual(guard.leak_findings(s, {}), [])
+                self.assertEqual(mask.check_snapshot({"a": s}), [])
+
+    def test_what_is_not_a_date_or_a_list_still_counts(self):
+        from notices import guard
+        # Not a date: a "+" in front of it, a month or a day that does not exist, a slash.
+        for s, want in (("+2026-12-03 412", "…3412"), ("2026-13-03 412", "…3412"),
+                        ("2026-12-32 412", "…2412"), ("13-13-2026 412", "…6412"),
+                        ("2026/12/03 412 555 0100", "2026/12/…0100")):
+            with self.subTest(s=s):
+                self.assertEqual(mask.mask_text(s), want)
+                self.assertIn("phone number", guard.leak_findings(s, {}))
+        # A list needs no "+" and no segment of three or more digits: with either it is a number.
+        for s, want in (("+1 55 50 10 01 23", "…0123"), ("555 01 00 12 34", "…1234"),
+                        ("55-50-10-01-23", "…0123")):
+            with self.subTest(s=s):
+                self.assertEqual(mask.mask_text(s), want)
+                self.assertEqual(mask.leak_kinds(s), ["phone number"])
+        # A row of short numbers that makes 13 or more digits is still card-like, as before.
+        self.assertEqual(mask.leak_kinds("12 15 9 14 20 11 18"), ["card number"])
 
     # A "+" starts a number of its own: a time, a version or a label glued in front with a colon or
     # a dot does not hide it, in the masker or the detector.
@@ -311,11 +349,32 @@ class PhoneTests(unittest.TestCase):
                 self.assertNotIn("card number", mask.leak_kinds(s))
 
     def test_a_long_number_with_a_plus_is_a_phone_number(self):
-        # Up to 15 digits with a leading "+" is a phone number, not card-like: it keeps its last four.
-        s = "call +1 555 0100 123 45 now"
-        self.assertEqual(mask.mask_text(s), "call \u20262345 now")
-        self.assertEqual(mask.leak_kinds(s), ["phone number"])
-        self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
+        # Up to 15 digits with a leading "+" is a phone number, not card-like: it keeps its last four,
+        # or with a group of five or more digits becomes [number].
+        for s, want in (("call +44 555 0100 0123 now", "call \u20260123 now"),
+                        ("call +44 555 0100 01234 now", "call [number] now")):
+            with self.subTest(s=s):
+                self.assertEqual(mask.mask_text(s), want)
+                self.assertEqual(mask.leak_kinds(s), ["phone number"])
+                self.assertEqual(mask.check_snapshot({"a": mask.mask_text(s)}), [])
+
+    # A phone number ends at the first group that makes it a whole number, with a "+" or without:
+    # a count written after it is no part of it, so the count stays and no wrong digits show.
+    COUNT_AFTER_A_NUMBER = {
+        "+1 555 010 0123 12 texts": "[number] 12 texts",
+        "call +1 555 0100 123 45 now": "call [number] 45 now",
+        "+44 20 7946 0958 3 replies": "[number] 3 replies",
+        "555-010-0123 7 texts": "[number] 7 texts",
+    }
+
+    def test_a_count_after_a_phone_number_stays_outside_it(self):
+        from notices import guard
+        for s, want in self.COUNT_AFTER_A_NUMBER.items():
+            with self.subTest(s=s):
+                self.assertEqual(mask.mask_text(s), want)
+                self.assertEqual(mask.leak_kinds(s), ["phone number"])
+                self.assertIn("phone number", guard.leak_findings(s, {}))
+                self.assertEqual(mask.check_snapshot({"a": want}), [])
 
     # Only the masker's own tokens are skipped as already masked: "…" and exactly four digits that
     # run on to nothing, and one letter of a masked address. Text that only looks like them counts.
@@ -323,7 +382,8 @@ class PhoneTests(unittest.TestCase):
         # "…0123" counts as masked only where no digit follows it, so a phone number that more digits
         # follow on the line is masked whole, in one pass of mask_phones as in mask_text.
         self.assertEqual(mask.mask_text("555-010-0123 10:00"), "[number] 10:00")
-        self.assertEqual(mask.mask_phones("+1 55 50 10 00 55 50 10 00 55 50"), "[number] 00 55 50")
+        self.assertEqual(mask.mask_phones("+1 55 50 10 00 55 50 10 00 55 50"), "[number] 50 10 00 55 50")
+        self.assertEqual(mask.mask_phones("+1 555 010 0123 12 texts"), "[number] 12 texts")
 
     def test_text_that_mimics_masked_output_is_still_detected(self):
         for s, kind in (("\u20261234 5678 9012", "phone number"), ("\u20261234-5678-9012-3456", "card number"),

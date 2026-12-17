@@ -152,6 +152,17 @@ class GuardTests(unittest.TestCase):
                 self.assertIn("client text contains phone number", r.reasons)
                 self.assertNotIn(raw, " ".join(r.reasons))
 
+    # A date next to a count, or a row of counts, is no phone number: a client may be told it
+    def test_a_date_and_a_count_are_not_refused_for_client(self):
+        for text in ("On 2026-12-03 12 checks ran and all passed.", "2026-12-03 412 sign-ins",
+                     "Daily counts: 12 15 9 14 20 11"):
+            with self.subTest(text=text):
+                self.assertEqual(guard.leak_findings(text, {}), [])
+                self.assertTrue(self.check(["security@acme.example"], "findings", text=text).ok)
+        r = self.check(["security@acme.example"], "findings", text="+1 555 010 0123 12 texts")
+        self.assertFalse(r.ok)
+        self.assertIn("client text contains phone number", r.reasons)
+
     # A word that starts or ends with punctuation still matches as a whole word
     def test_leak_words_with_edge_punctuation_match(self):
         for word, text in (("acme.internal", "see acme.internal today"), ("(acme)", "the (acme) team"),
