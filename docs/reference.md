@@ -133,7 +133,11 @@ unverified.
   counted; a profile with no acted cursor yet is not judged. Each notice is keyed
   `wt-darkseat-<profile>-<onset>-<kind><n>` (the API's `Idempotency-Key`), built once and saved before
   its first attempt, and every retry or restart sends the same bytes, so a retry is deduped by the
-  API (no answer, and a 409 `idempotency_in_flight`, keep the key). A notice is built again under a
+  API (no answer, and a 409 `idempotency_in_flight`, keep the key). Each address in `to` gets its own
+  request under its own key (with more than one address, the notice's key and `-<tag>`, a hash of the
+  address in lower case), because the API refuses a whole send when any one address in it is
+  suppressed: a refused address costs only its own mail, a notice counts as delivered once any
+  address has it, and an address that has it is never sent it again. A notice is built again under a
   new key when its key can no longer deliver: a 502 the API stored as `outcome: unknown` (it replays
   that to every retry), a second 5xx on one key, `idempotency_conflict`, or a key in flight past 15
   minutes; and a rebuild can send a notice twice, if the first did go out (a duplicate beats an alarm

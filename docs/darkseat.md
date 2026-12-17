@@ -64,15 +64,39 @@ case letters, digits and `_` only), a `name` only where it is the token straight
 
 `POST {api_url}/v1/inboxes/{inbox_id}/messages` with `Authorization: Bearer <key>`,
 `Idempotency-Key: <client_id>` and the JSON `{to, subject, text, client_id, from_display_name}`
-(`from_display_name` only when set).
+(`from_display_name` only when set), **once per address**: each request has one address in `to`.
 
 - **`client_id` = `wt-darkseat-<profile>-<onset>-<kind><n>`**: `onset` is the epoch of the cycle that
   first found the episode dark, saved before anything is sent; `n` is the notice's number in the
-  episode (`dark1`, `reminder2`, `reminder3`, `recovered4`).
+  episode (`dark1`, `reminder2`, `reminder3`, `recovered4`). With more than one address in `to`,
+  each address's request has its own key: that, then `-<tag>`, the first 10 hex digits of the
+  SHA-256 of the address in lower case (`wt-darkseat-acme-1767614400-dark1-e06adb6a9c`). A key is
+  stable across restarts, and the address itself is never in a key or a log line.
+- **One request per address.** The Inbox API refuses a whole send when any one address in it is
+  suppressed, and it suppresses an address by itself after a hard bounce or a complaint, so a setup
+  that worked can stop later with no config change. With one request to every address, one refused
+  address would stop the alarm for all of them: a day with one good and one suppressed address would
+  deliver nothing. Instead a refused address costs only its own mail:
+  - **Delivered once any address has it.** The episode advances (the count, the reminder clock) and
+    the failing streak ends at the first 2xx.
+  - **Never twice to one address.** An address that has the notice is not sent it again; only the
+    others retry, each on its own key, under the rules below, each with its own wait.
+  - **Until the next notice.** The rest keep trying until the notice no longer fits, or the next
+    notice is due, which goes to every address. A recovery that reached any address closes the
+    episode; it is kept only while the rest still have the recovery to get, or until the profile is
+    dark again, which is a new episode.
+  - **Named by position.** An address that keeps failing is named in `daemon-darkseat.log`, the
+    profile log's `error:` line and `just status` by its place in `to` (`recipient 2 of 2`), never
+    by address.
+  - **One address, one request.** A profile with one address sends the notice under its own key,
+    with no tag.
 - **A notice is built once.** Its payload is saved with the state before the first attempt, and
   every retry, after a restart too, sends those exact bytes. The API replays a key's answer only for
-  an identical body, so a lost answer or a restart cannot send a notice twice on its own. Only a
-  notice built again under a new key (below) can send a mail twice.
+  an identical body, so a same-key retry, after a lost answer or a restart, never sends a second
+  mail by itself. **A notice can still go twice**, though: when the API's own send fails after the
+  mail provider took the mail, the API cannot know the mail went and answers a 502 marked
+  `outcome: unknown` (below), which spends the key, and the notice is built again under a new key.
+  So can a key in flight past the bound (below), and a disk that refuses writes (see State).
 - **What the Inbox API does with a key** is what the rules below rely on:
   - the same key with the same body **replays** the first request's answer, so a retry sends
     nothing a second time;
@@ -89,8 +113,10 @@ case letters, digits and `_` only), a `name` only where it is the token straight
 - **Nothing advances without a 2xx.** A failed send is noted in `daemon-darkseat.log`. The third
   failed attempt in a row is told once on the profile's own log, as
   `error: darkseat: <kind> notice to the operator not delivered after 3 attempts — last: HTTP 401; …`
-  (`not confirmed`, when the last answer was in flight), so the seat and `just unactioned` see it
-  when the seat is back. The streak belongs to the episode: a notice built again does not restart
+  (`not confirmed`, when the last answer was in flight; `to the operator (recipient 2 of 2)` when
+  `to` has more than one address), so the seat and `just unactioned` see it when the seat is back.
+  An attempt is a cycle: one with a failed request and no 2xx is one more in a row, however many
+  addresses failed in it. The streak belongs to the episode: a notice built again does not restart
   it, a restart does not forget it, and only a delivery ends it, after which a new streak is told
   again.
 - **No answer** (a timeout, a network error): the same key goes again next cycle. The request may
@@ -157,16 +183,21 @@ case letters, digits and `_` only), a `name` only where it is the token straight
   with only its recovery notice outstanding, reads `clear again; recovery notice NOT delivered (…);
   was dark since <onset>, <n> notice(s) delivered`. A seat dark again after a failed recovery reads
   `DARK since …; reminder notice NOT delivered (…)`: the recovery's failure is carried over as the
-  reminder's, the notice the dark seat is owed, so a failing send path still shows. When the send
-  path is what failed, the error line above lands in the dark seat's own log, so the operator's
-  glance at the host is the one place left that says so.
+  reminder's, the notice the dark seat is owed, so a failing send path still shows. A notice that
+  reached some addresses and not the rest reads `…; dark notice delivered to 1 of 2 recipients, NOT
+  to recipient 2 (3 failed in a row, last: HTTP 422 …)`, or `…, not yet to recipient 2` while that
+  address waits; a recovery likewise, after `clear again;`. When the send path is what failed, the
+  error line above lands in the dark seat's own log, so the operator's glance at the host is the one
+  place left that says so.
 - **A notice retried for hours keeps its bytes**, so the age it gives is the age when it was built,
   and its last line says when that was.
 - **A notice that no longer fits is dropped unsent**: a dark or reminder notice once the profile is
-  clear, a recovery once it is dark again, and any notice whose `to` or `from_display_name` the
-  config has changed since (so a corrected address is used at once, under a new number). A dark
-  notice that never got through closes its episode silently when the profile clears: there is
-  nothing to recover from.
+  clear, and a recovery once it is dark again. A dark notice that never got through closes its
+  episode silently when the profile clears: there is nothing to recover from.
+- **A changed `to` or `from_display_name` builds the notice again** under a new number, so a
+  corrected address is used at once, for every address that does not have the notice yet: one that
+  has it is not sent it again. Remove a refused address, and a notice every remaining address has is
+  complete.
 - **Redirects are refused**: urllib would carry the `Authorization` header to wherever one points.
   A 3xx is a failed send.
 
@@ -187,7 +218,7 @@ Per profile, in `~/.config/watchtower/config.json` (re-read every cycle; no rest
 
 | Key | Default | Meaning |
 |---|---|---|
-| `to` | required | A list of addresses, or one address as a string. No usable `to`: the profile is not watched, and a block that holds anything else says so once in `daemon-darkseat.log`. |
+| `to` | required | A list of addresses, or one address as a string. Each address gets its own request; one named twice (in any case) is sent once. No usable `to`: the profile is not watched, and a block that holds anything else says so once in `daemon-darkseat.log`. |
 | `inbox_id` | required | The inbox the mail is sent from. Without it the profile is parked. |
 | `api_key` | the inbox block's | Optional. See the key order below. |
 | `api_url` | `inbox.api_url` | Optional, and only together with `api_key`: set without it, the profile is parked. Must be `https://`. |
@@ -215,7 +246,9 @@ block's key to another host.
 
 `~/.local/state/watchtower/darkseat/<profile>.json` holds the episode (`onset`, the oldest stamp at
 onset, the notice number `seq`, the delivered count `sent`, `last_kind`, `last_sent`, the failing
-streak `failing` and whether it was told, and the `pending` notice with its payload and attempts),
+streak `failing` and whether it was told, `closed` once a recovery reached an address, and the
+`pending` notice with its payload and, per address, its request, whether it was delivered, and its
+key's attempts),
 plus `since` (the last cycle, shown by `just status`, with the episode as above) and `build` (for
 `just fleet`). It is rewritten every completed cycle, so it is the source's watermark: the watchdog
 reports a dead or wedged darkseat daemon (`error: watchdog: darkseat stale`) like any other source. A
@@ -233,9 +266,12 @@ no credential and makes no network call.
 exits 2, without starting a second daemon.
 
 The daemon keeps the state in memory and reads the file only when it first sees a profile, so a disk
-that refuses writes costs the memory of a restart, never a mail every cycle. A notice is still sent
-when its save failed (an alarm beats a dedupe), so after a restart on such a disk it can go again
-under a new onset.
+that refuses writes costs the memory of a restart, never a mail every cycle. **A full disk does not
+stop the alarm**: nothing the daemon writes before a send (its own log, the state file, the
+profile's log) can end the cycle, so a notice is still sent when its save failed (an alarm beats a
+dedupe); a line the daemon log cannot take is lost, never the mail. After a restart on such a disk
+a notice can go again: under its own key, which the API answers from its record of the key, or
+under a new onset, a second mail.
 
 ## Setup
 
@@ -261,6 +297,14 @@ under a new onset.
 - **A seat busy for longer than the threshold is dark** to this daemon, though it is alive. Raise
   `after_minutes` for a seat that runs long jobs without clearing, or ignore the sources it leaves
   open on purpose with `ignore_sources`.
+- **A seat that runs just past the threshold costs two mails per flip, even with a healthy API**: a
+  dark notice when its oldest wake reaches `after_minutes`, and a recovery a cycle or two later when
+  it clears, every time it does so (two per address in `to`). The cost during an outage is under
+  Delivery; this one needs no outage. Raise `after_minutes` above the seat's usual turnaround.
+- **One address in `to` can be refused for good** by the Inbox API, which suppresses an address by
+  itself after a hard bounce or a complaint. The other addresses still get every notice; the refused
+  one is retried at the 30-minute cap, told on the seat's log, and shown on the darkseat row of
+  `just status` as `NOT to recipient <n>`. Fix or remove that address in `to`.
 - **The mail goes through the Inbox platform, and nothing else carries the alarm.** If the platform
   is down, or the key or `to` is wrong, the notice keeps being retried, never given up: a refusal
   (a wrong key or `to`, a 429) waits 2 doubling to 30 minutes, a 5xx 2 doubling to 15 minutes, and

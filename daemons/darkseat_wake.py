@@ -32,8 +32,25 @@ Delivery is idempotent and retried:
   ``wt-darkseat-<profile>-<onset>-<kind><n>``, ``n`` its number within the episode.
 - A notice is built ONCE: its payload is saved with the state before the first attempt and every
   retry sends those exact bytes, because the API replays a key's answer only for an identical body
-  (the same key with another body is a 409 conflict). A restart or a lost response therefore
-  cannot double-send; only a notice built again under a new key (below) can.
+  (the same key with another body is a 409 conflict). A same-key retry, after a restart or a lost
+  answer, therefore never sends a second mail by itself. A notice can still go twice: when the
+  API's own send fails after the mail provider took the mail, it answers the 502 marked
+  ``outcome: unknown`` (below), which spends the key, and the notice is built again under a new
+  key; a key in flight past the bound, and a disk that refuses writes, can do the same.
+- One request per address. The API refuses a whole send when any one address in it is suppressed,
+  and it suppresses an address by itself after a hard bounce or a complaint, so one request to every
+  address would let one refused address silence the alarm for all of them, with no config change.
+  Each address of a notice gets its own request and key: with one address the notice's own key (a
+  notice saved by an older build, as one request, finishes under its key and bytes), with more the
+  notice's key and ``-<tag>``, the first 10 hex digits of the SHA-256 of the address in lower case
+  (``address_tag``; never the address). The rules below apply to each address's key, and each
+  address has its own wait. An address that has the notice is never sent it again; only the others
+  retry. A notice counts as delivered (the episode advances) once any address has it; the rest keep
+  trying until it no longer fits or the next notice is due, which goes to every address. A recovery
+  that reached any address closes the episode, which is kept only while the rest still have the
+  recovery to get, or until the profile is dark again (a new episode). An address that keeps
+  failing is named, in the logs and ``just status``, by its position in ``to``
+  (``recipient 2 of 2``), never by address.
 - What the Inbox API does with a key, which the rules below rely on: the same key with the same
   body replays the first request's answer; the same key with a different body is a 409
   ``idempotency_conflict``; a retry that lands while the first request with the key is still
@@ -42,10 +59,12 @@ Delivery is idempotent and retried:
   retry is a real retry; a send failure whose outcome it cannot know (the mail provider may have
   taken the mail) STORES its 502 on the key, marked ``error.details.outcome: "unknown"``, and
   REPLAYS it to every retry with the key for as long as it keeps the key.
-- The episode advances (``sent``, ``last_kind``, ``last_sent``) only on a 2xx. A failure is noted
-  (no secret). The third failed attempt in a row is told ONCE per streak as an ``error: darkseat:``
-  line in ``<profile>-darkseat.log``, which the seat's queue and ``just unactioned`` carry; the
-  streak is the episode's, so a notice built again does not restart it, and only a 2xx ends it.
+- The episode advances (``sent``, ``last_kind``, ``last_sent``) only on a 2xx (to any address). A
+  failure is noted (no secret). The third failed attempt in a row (a cycle with a failed request and
+  no 2xx is one attempt, however many addresses failed in it) is told ONCE per streak as an ``error:
+  darkseat:`` line in ``<profile>-darkseat.log``, which the seat's queue and ``just unactioned``
+  carry; the streak is the episode's, so a notice built again does not restart it, and only a 2xx
+  ends it.
   ``just status`` shows an open episode and a notice not yet delivered, so the operator's own glance
   sees a failing send path too.
 - No answer (a timeout): the same key next cycle, the safe way to learn what became of a request
@@ -71,12 +90,16 @@ Delivery is idempotent and retried:
   holds for the next notice of any kind and keeps doubling across a flapping seat's flips; only the
   recovery notice skips a dark or reminder notice's wait. The wait is kept in memory only.
 - A notice built and retried for hours keeps its bytes, so its age is the age when it was built
-  (its "as of" line says when). A disk that refuses writes still sends (an alarm beats a dedupe),
-  so after a restart that notice can go again under a new onset.
+  (its "as of" line says when). A disk that refuses writes still sends (an alarm beats a dedupe):
+  nothing the daemon writes before a send (its own log, the state, the profile's log) can end the
+  cycle, since ``note`` swallows a refused write (were the print to raise OSError on a full disk,
+  the daemon would exit before the mail went). After a restart on such a disk a notice can go
+  again: under its key, which the API answers from its record, or under a new onset.
 - A notice that no longer fits is dropped unsent: a dark or reminder notice once the profile has
-  cleared, a recovery once it is dark again, any notice whose ``to`` or ``from_display_name`` the
-  config has since changed (so a corrected address is used). The next notice due takes the next
-  number, so a key is never reused for another body.
+  cleared, a recovery once it is dark again. A notice whose ``to`` or ``from_display_name`` the
+  config has since changed is built again under the next number (so a corrected address is used at
+  once), for every address that does not have it yet. A notice always takes the next number, so a
+  key is never reused for another body.
 
 Keys: ``darkseat.api_key``, else the per-inbox key for ``darkseat.inbox_id`` in the profile's
 ``inbox`` block, else that block's ``api_key`` (the ``inbox_wake`` order); ``api_url`` defaults to
@@ -89,11 +112,12 @@ header in-process: never printed, logged, saved or put on a command line, and on
 wherever a redirect points).
 
 State, ``~/.local/state/watchtower/darkseat/<profile>.json``: the episode (onset, oldest event
-stamp at onset, notice numbers, sent count, last notice kind and time, the pending notice) plus
-``since`` and ``build``. It is rewritten every completed cycle, so it is also this source's
-watermark: the watchdog covers a dead or wedged darkseat daemon like any other source. The state
-is held in memory between cycles and loaded from disk only when a profile is first seen, so a disk
-that refuses writes costs a restart's memory, never a mail every cycle.
+stamp at onset, notice numbers, sent count, last notice kind and time, the pending notice with each
+address's request and the state of its key) plus ``since`` and ``build``. It is rewritten every
+completed cycle, so it is also this source's watermark: the watchdog covers a dead or wedged
+darkseat daemon like any other source. The state is held in memory between cycles and loaded from
+disk only when a profile is first seen, so a disk that refuses writes costs a restart's memory,
+never a mail every cycle.
 
 Config (per profile)::
 
@@ -196,11 +220,18 @@ Settings = collections.namedtuple("Settings", "to after renotify ignore display"
 
 
 def note(line):
+    """A line on the daemon log (stdout). Never raises: the log is on the same disk as the state, and on
+    a full disk the print raises OSError, which would end the cycle and the daemon before the mail
+    went. A disk that refuses writes still sends."""
     try:
-        print(line, flush=True)
-    except UnicodeEncodeError:
-        # As every daemon here does: a line the stream cannot encode is printed as its ascii().
-        print(ascii(line), flush=True)
+        try:
+            print(line, flush=True)
+        except UnicodeEncodeError:
+            # As every daemon here does: a line the stream cannot encode is printed as its ascii().
+            print(ascii(line), flush=True)
+    except (OSError, ValueError):
+        # A full disk (OSError), or a closed stream (ValueError): the line is lost, the alarm is not.
+        pass
 
 
 def now_ts():
@@ -234,7 +265,8 @@ def span(secs):
 # --------------------------------------------------------------------------
 
 def recipients(block):
-    """``to`` as a list of non-empty strings; a single string is one recipient."""
+    """``to`` as a list of non-empty strings; a single string is one recipient. An address named twice
+    (in any case) is kept once: each address gets its own request, keyed by the address in lower case."""
     if not isinstance(block, dict):
         return []
     to = block.get("to")
@@ -242,7 +274,12 @@ def recipients(block):
         to = [to]
     if not isinstance(to, list):
         return []
-    return [a.strip() for a in to if isinstance(a, str) and a.strip()]
+    out, seen = [], set()
+    for a in to:
+        if isinstance(a, str) and a.strip() and a.strip().lower() not in seen:
+            seen.add(a.strip().lower())
+            out.append(a.strip())
+    return out
 
 
 def configured(block):
@@ -489,12 +526,52 @@ def render(kind, profile, sv, s, ep, now, here):
 
 
 def build_payload(kind, profile, sv, s, ep, now):
+    """The notice as built, to every recipient. It is never sent as it is: each address gets its own
+    request (``request_body``)."""
     subject, text = render(kind, profile, sv, s, ep, now, host())
     payload = {"to": list(s.to), "subject": subject, "text": text,
                "client_id": client_id(profile, ep["onset"], kind, ep["seq"])}
     if s.display:
         payload["from_display_name"] = s.display
     return payload
+
+
+def address_tag(address):
+    """A short stable tag for one address: the first 10 hex digits of the SHA-256 of the address in
+    lower case. It names the address in a key, which is a request header and is logged, so the address
+    itself never is."""
+    return hashlib.sha256(address.strip().lower().encode("utf-8")).hexdigest()[:10]
+
+
+def request_body(payload, i):
+    """The request to the ``i``-th address of a notice: the notice with that one address in ``to``,
+    under its own key (the API refuses a whole send when any one address in it is suppressed, and it
+    suppresses an address by itself after a hard bounce or a complaint, so one request to every
+    address would let one refused address silence the alarm for all of them).
+
+    With one address the key is the notice's own, exactly as before per-address sends, so a notice
+    saved by an older build finishes under its key and bytes. With more, it is the notice's key and the
+    address's tag (``address_tag``), so each address's key is stable across restarts and distinct."""
+    to = payload["to"]
+    body = dict(payload)
+    body["to"] = [to[i]]
+    if len(to) > 1:
+        body["client_id"] = "%s-%s" % (payload["client_id"], address_tag(to[i]))
+    return body
+
+
+def _fresh_send(payload, i):
+    """One address's delivery of a notice: its request, kept so that every retry sends those bytes,
+    whether it is ``done`` (a 2xx) or ``spent`` (its key can no longer deliver), and the state of its
+    key (the rules of the module docstring, per key)."""
+    return {"body": request_body(payload, i), "done": False, "spent": False, "attempts": 0,
+            "last_error": None, "in_flight_since": None, "fivexx": 0}
+
+
+def _to(i, n):
+    """`` to recipient i of n`` for a note about one address of several; nothing when there is one,
+    so a one-address profile's lines read as they always did. A position, never the address."""
+    return "" if n == 1 else " to recipient %d of %d" % (i + 1, n)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -640,20 +717,60 @@ def _int(v):
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
+def _clean_send(x, address):
+    """One address's delivery as saved, or None. Its request must be to that address alone."""
+    if not isinstance(x, dict):
+        return None
+    body = x.get("body")
+    if not (isinstance(body, dict) and isinstance(body.get("client_id"), str)
+            and isinstance(body.get("subject"), str) and isinstance(body.get("text"), str)
+            and isinstance(body.get("to"), list) and len(body["to"]) == 1
+            and isinstance(body["to"][0], str) and body["to"][0].lower() == address.lower()):
+        return None
+    return {"body": body, "done": x.get("done") is True, "spent": x.get("spent") is True,
+            "attempts": _int(x.get("attempts")) or 0,
+            "last_error": x.get("last_error") if isinstance(x.get("last_error"), str) else None,
+            "in_flight_since": _int(x.get("in_flight_since")),
+            # The 5xx answers this key has had, for the one same-key retry after an unmarked one.
+            "fivexx": _int(x.get("fivexx")) or 0}
+
+
+def _legacy_many(p):
+    """Is this a pending notice saved by an older build, before per-address sends, to more than one
+    address? Such a notice went as ONE request to every address, under the notice's own key."""
+    payload = p.get("payload") if isinstance(p, dict) else None
+    return (isinstance(payload, dict) and "sends" not in p and isinstance(payload.get("to"), list)
+            and len(payload["to"]) > 1)
+
+
 def _clean_pending(p):
     if not isinstance(p, dict) or p.get("kind") not in ("dark", "reminder", "recovered"):
         return None
     payload = p.get("payload")
     if not (isinstance(payload, dict) and isinstance(payload.get("client_id"), str)
             and isinstance(payload.get("subject"), str) and isinstance(payload.get("text"), str)
-            and isinstance(payload.get("to"), list)):
+            and isinstance(payload.get("to"), list) and payload["to"]
+            and all(isinstance(a, str) and a for a in payload["to"])):
+        return None
+    to = payload["to"]
+    sends = p.get("sends")
+    if sends is None:
+        # Saved before per-address sends: one request, the notice's payload, under its own key, and the
+        # key's state on the notice. To one address that request IS its per-address send (``request_body``
+        # gives the same key and bytes), so it finishes under them. To more, it is dropped, and built
+        # again per address under the next number (``load_state`` says so).
+        if len(to) != 1:
+            return None
+        sends = [dict(p, body=payload)]
+    if not isinstance(sends, list) or len(sends) != len(to):
+        return None
+    sends = [_clean_send(x, a) for x, a in zip(sends, to)]
+    if any(x is None for x in sends):
         return None
     return {"kind": p["kind"], "seq": _int(p.get("seq")) or 0, "payload": payload,
-            "attempts": _int(p.get("attempts")) or 0,
-            "last_error": p.get("last_error") if isinstance(p.get("last_error"), str) else None,
-            "in_flight_since": _int(p.get("in_flight_since")),
-            # The 5xx answers this key has had, for the one same-key retry after an unmarked one.
-            "fivexx": _int(p.get("fivexx")) or 0}
+            # Delivered to at least one address, so the episode has advanced for it.
+            "counted": p.get("counted") is True or any(x["done"] for x in sends),
+            "sends": sends}
 
 
 def _clean_failure(f):
@@ -670,14 +787,24 @@ def _clean_episode(ep):
     if not isinstance(ep, dict) or _int(ep.get("onset")) is None:
         return None
     seq, sent = _int(ep.get("seq")) or 0, _int(ep.get("sent")) or 0
-    pending = _clean_pending(ep.get("pending"))
+    raw = ep.get("pending")
+    # The number of a pending notice that is dropped here is still never reused.
+    raw_seq = (_int(raw.get("seq")) if isinstance(raw, dict) else None) or 0
+    pending = _clean_pending(raw)
+    closed = ep.get("closed") is True
+    if closed and (pending is None or pending["kind"] != "recovered"):
+        # A closed episode is kept only for what is left of its recovery notice.
+        return None
     return {"onset": ep["onset"],
             "oldest": ep.get("oldest") if isinstance(ep.get("oldest"), str) else None,
-            "seq": max(seq, sent, pending["seq"] if pending else 0), "sent": sent,
+            "seq": max(seq, sent, raw_seq), "sent": sent,
             "last_kind": ep.get("last_kind") if ep.get("last_kind") in ("dark", "reminder") else None,
             "last_sent": _int(ep.get("last_sent")),
             "failing": _int(ep.get("failing")) or 0, "failing_told": ep.get("failing_told") is True,
             "last_failure": _clean_failure(ep.get("last_failure")),
+            # The recovery notice reached at least one address: the episode is over, and is kept only
+            # until the rest of its recipients have the recovery too, or the profile is dark again.
+            "closed": closed,
             "pending": pending}
 
 
@@ -695,7 +822,12 @@ def load_state(profile):
         return {"episode": None}
     if not isinstance(raw, dict):
         return {"episode": None}
-    return {"episode": _clean_episode(raw.get("episode"))}
+    ep = raw.get("episode")
+    if isinstance(ep, dict) and _legacy_many(ep.get("pending")):
+        note("[%s] a notice saved before per-address sends, to %d recipients as one request, is built "
+             "again under the next number, one request per address; if its first request did go out, "
+             "this sends it twice" % (profile, len(ep["pending"]["payload"]["to"])))
+    return {"episode": _clean_episode(ep)}
 
 
 def _in_flight(detail):
@@ -728,14 +860,34 @@ def status_line(path):
     failing = ("%s (%d failed in a row, last: %s)" % (_not_yet(last["detail"]), ep["failing"], last["detail"])
                ) if ep["failing"] and last else None
     kind = p["kind"] if p else (last["kind"] if last else None)
+    partial = _partly(p, ep) if p is not None and p["counted"] else None
     if kind == "recovered":
         # The profile is clear again, and only the notice saying so is outstanding.
-        return "clear again; recovery notice %s; was dark since %s, %d notice(s) delivered" % (
-            failing or "not yet sent", iso(ep["onset"]), ep["sent"])
+        return "clear again; %s; was dark since %s, %d notice(s) delivered" % (
+            partial or "recovery notice %s" % (failing or "not yet sent"), iso(ep["onset"]), ep["sent"])
     out = "DARK since %s, %d notice(s) delivered" % (iso(ep["onset"]), ep["sent"])
-    if failing:
+    if partial:
+        out += "; " + partial
+    elif failing:
         out += "; %s notice %s" % (last["kind"], failing)
     return out
+
+
+def _partly(p, ep):
+    """A notice delivered to some of its recipients and not yet to the rest: which ones, by position in
+    ``to``, never by address."""
+    sends = p["sends"]
+    rest = [str(i + 1) for i, x in enumerate(sends) if not x["done"]]
+    if not rest:
+        return None
+    head = "%s notice delivered to %d of %d recipients" % (
+        "recovery" if p["kind"] == "recovered" else p["kind"], len(sends) - len(rest), len(sends))
+    who = "recipient%s %s" % ("s" if len(rest) > 1 else "", ", ".join(rest))
+    last = ep["last_failure"]
+    if ep["failing"] and last:
+        return "%s, %s to %s (%d failed in a row, last: %s)" % (
+            head, "not confirmed" if _in_flight(last["detail"]) else "NOT", who, ep["failing"], last["detail"])
+    return "%s, not yet to %s" % (head, who)
 
 
 def save_state(profile, state, now):
@@ -766,10 +918,11 @@ class Memory(object):
         self.states = {}
         self.parked = {}
         self.said = set()
-        #: profile -> the wait after a refusal or a 5xx: ``{"mark", "kind", "notice", "until", "delay",
-        #: "reason", "said"}``; ``notice`` is the kind of the notice whose failure set it (see
-        #: ``_wait_mark`` for what it holds for, ``_waiting`` for its one exception, ``_set_wait`` for its
-        #: length). In memory only, so a restart tries at once.
+        #: (profile, address in lower case) -> the wait after a refusal or a 5xx on that address's
+        #: request: ``{"mark", "kind", "notice", "until", "delay", "reason", "said"}``; ``notice`` is the
+        #: kind of the notice whose failure set it (see ``_wait_mark`` for what it holds for,
+        #: ``_waiting`` for its one exception, ``_set_wait`` for its length). One address's wait never
+        #: holds another's request. In memory only, so a restart tries at once.
         self.backoff = {}
 
     def say_once(self, profile, line):
@@ -778,15 +931,52 @@ class Memory(object):
             note("[%s] %s" % (profile, line))
 
 
-def _fits(pending, verdict, s):
-    """Does a built notice still say something true, to the recipients the config names now?"""
+def _fits(pending, verdict):
+    """Does a built notice still say something true?"""
     if pending["kind"] == "recovered":
-        if verdict != "clear":
-            return False
-    elif verdict != "dark":
-        return False
+        return verdict == "clear"
+    return verdict == "dark"
+
+
+def _same_recipients(pending, s):
+    """Was the notice built for the recipients and sender name the config names now?"""
     p = pending["payload"]
     return p.get("to") == list(s.to) and p.get("from_display_name") == s.display
+
+
+def _give_up(profile, pending, why):
+    """A notice that no longer fits, or that the next notice replaces, is not sent again."""
+    sends = pending["sends"]
+    done = sum(1 for x in sends if x["done"])
+    if done:
+        note("[%s] %s notice %s, delivered to %d of %d recipients, goes no further: %s"
+             % (profile, pending["kind"], pending["payload"]["client_id"], done, len(sends), why))
+    else:
+        note("[%s] %s notice %s dropped unsent: %s" % (profile, pending["kind"], pending["payload"]["client_id"], why))
+
+
+def _build_notice(kind, profile, sv, s, ep, now, keep=None, counted=False):
+    """Build a notice under the episode's next number, as the pending one: each address's request from
+    this build, except where ``keep`` (address in lower case -> a send of an earlier build of the same
+    notice) has one to keep: an address that already has the notice keeps its delivery, never sent it
+    twice, and one still alive on its key keeps its key and bytes."""
+    ep["seq"] += 1
+    payload = build_payload(kind, profile, sv, s, ep, now)
+    keep = keep or {}
+    ep["pending"] = {"kind": kind, "seq": ep["seq"], "counted": counted, "payload": payload,
+                     "sends": [keep.get(a.lower()) or _fresh_send(payload, i) for i, a in enumerate(payload["to"])]}
+
+
+def _settle(state, ep):
+    """A notice every address has is complete: a recovery closes the episode, any other kind leaves
+    it waiting for the next notice due. The episode as it now stands, or None."""
+    pending = ep["pending"]
+    if pending is not None and all(x["done"] for x in pending["sends"]):
+        if pending["kind"] == "recovered":
+            state["episode"] = None
+            return None
+        ep["pending"] = None
+    return ep
 
 
 def _due(ep, verdict, now, renotify):
@@ -813,10 +1003,18 @@ def check_profile(profile, pcfg, target, state, now, memory):
                         % os.path.join(STATE_ROOT, profile, "acted.json"))
     ep = state.get("episode")
 
+    if ep is not None and ep["closed"] and verdict == "dark":
+        # The recovery notice reached at least one address, so the episode is over: dark again is a
+        # new episode, whose dark notice goes to every address, and the rest of the
+        # recovery gives way to it.
+        _give_up(profile, ep["pending"], "the profile is dark again, a new episode")
+        state["episode"] = ep = None
+
     if verdict == "dark" and ep is None:
         ep = state["episode"] = {"onset": int(now), "oldest": sv.oldest.ts, "seq": 0, "sent": 0,
                                  "last_kind": None, "last_sent": None, "failing": 0,
-                                 "failing_told": False, "last_failure": None, "pending": None}
+                                 "failing_told": False, "last_failure": None, "closed": False,
+                                 "pending": None}
         note("[%s] dark: oldest unactioned wake %s old (%s); episode %d opened"
              % (profile, span(now - sv.oldest.epoch), _event(sv.oldest), ep["onset"]))
         save_state(profile, state, now)  # the onset names every notice of the episode: saved first
@@ -832,38 +1030,64 @@ def check_profile(profile, pcfg, target, state, now, memory):
         if verdict == "dark" and last and last["kind"] == "recovered":
             ep["last_failure"] = dict(last, kind="reminder")
         pending = ep["pending"]
-        if pending is not None and not _fits(pending, verdict, s):
-            note("[%s] %s notice %s dropped unsent: the profile is %s now, or its recipients changed"
-                 % (profile, pending["kind"], pending["payload"]["client_id"], verdict))
-            ep["pending"] = None
-        if ep["pending"] is None:
+        if pending is not None and not _fits(pending, verdict):
+            _give_up(profile, pending, "the profile is %s now" % verdict)
+            ep["pending"] = pending = None
+        elif pending is not None and pending["counted"] and verdict == "dark" and _due(ep, verdict, now, s.renotify):
+            # Delivered to some addresses, not yet to the rest, and the next notice is due: it goes to
+            # every address, so the rest of this one gives way to it.
+            _give_up(profile, pending, "the next notice is due, to every recipient")
+            ep["pending"] = pending = None
+        if pending is not None:
+            same = _same_recipients(pending, s)
+            if not same or any(x["spent"] and not x["done"] for x in pending["sends"]):
+                # Built again under the next number. Changed recipients or sender name (a corrected
+                # address is used at once): every address that does not have the notice gets the new
+                # build. A spent key (see ``_failed``): only its address does, and another address's
+                # key still alive is kept. Either way an address that has it is never sent it again.
+                if not same:
+                    note("[%s] %s notice %s is built again: its recipients or sender name changed"
+                         % (profile, pending["kind"], pending["payload"]["client_id"]))
+                keep = {x["body"]["to"][0].lower(): x for x in pending["sends"]
+                        if x["done"] or (same and not x["spent"])}
+                _build_notice(pending["kind"], profile, sv, s, ep, now, keep, pending["counted"])
+                if all(x["done"] for x in ep["pending"]["sends"]):
+                    # Every address the config names now has it (the failing one was removed), so
+                    # nothing is failing any more.
+                    ep.update(failing=0, failing_told=False, last_failure=None)
+                ep = _settle(state, ep)
+                save_state(profile, state, now)  # built once: every retry sends these bytes
+        if ep is not None and ep["pending"] is None:
             kind = _due(ep, verdict, now, s.renotify)
             if kind == "drop":
                 note("[%s] clear before any notice was delivered: episode %d closed, nothing to recover"
                      % (profile, ep["onset"]))
                 state["episode"] = ep = None
             elif kind:
-                ep["seq"] += 1
-                ep["pending"] = {"kind": kind, "seq": ep["seq"], "attempts": 0, "last_error": None,
-                                 "in_flight_since": None, "fivexx": 0,
-                                 "payload": build_payload(kind, profile, sv, s, ep, now)}
+                _build_notice(kind, profile, sv, s, ep, now)
                 save_state(profile, state, now)  # built once: every retry sends these bytes
-        if ep is not None and ep["pending"] is not None and not _waiting(profile, target, ep, now, memory):
-            _send(profile, target, state, ep, now, memory)
+        if ep is not None and ep["pending"] is not None:
+            _send_all(profile, target, state, ep, now, memory)
 
     save_state(profile, state, now)
 
 
-def _wait_mark(target, payload):
-    """What a wait holds for, as a digest: the key and URL, and the recipients and sender name. A
+def _wait_mark(target, body):
+    """What a wait holds for, as a digest: the key and URL, and the request's address and sender name. A
     changed key or URL, or a corrected address, ends a wait. A notice built again under a new number,
     of whatever kind, does not, so a wait after a 5xx still holds (and doubles) across the rebuild that
     follows it, and across a flapping seat's flips (with the kind in the mark, every flip would drop
     the other kind's notice, delete the wait, and start the doubling again at 120 s: 120 new keys in
     2 h of a 60 s flip). Which notice kind set a wait is kept beside it, for the one exception, in
     ``_waiting``. Memory only."""
-    return hashlib.sha256(json.dumps([target.url, target.key, payload.get("to"),
-                                      payload.get("from_display_name")]).encode("utf-8")).hexdigest()
+    return hashlib.sha256(json.dumps([target.url, target.key, body.get("to"),
+                                      body.get("from_display_name")]).encode("utf-8")).hexdigest()
+
+
+def _slot(profile, send):
+    """Where one address's wait is kept: per profile and address (in lower case), so a wait on one
+    address never holds another's request."""
+    return (profile, send["body"]["to"][0].lower())
 
 
 def _refused(status):
@@ -871,14 +1095,16 @@ def _refused(status):
     return status == 429 or (status is not None and 400 <= status < 500 and status not in (408, 409, 425))
 
 
-def _waiting(profile, target, ep, now, memory):
-    """Is this notice inside a wait a refusal or a 5xx set? See ``_wait_mark`` for what ends one."""
-    wait = memory.backoff.get(profile)
+def _waiting(profile, target, pending, i, now, memory):
+    """Is this address's request inside a wait a refusal or a 5xx set? See ``_wait_mark`` for what ends
+    one."""
+    send = pending["sends"][i]
+    slot = _slot(profile, send)
+    wait = memory.backoff.get(slot)
     if wait is None:
         return False
-    pending = ep["pending"]
-    if wait["mark"] != _wait_mark(target, pending["payload"]):
-        del memory.backoff[profile]
+    if wait["mark"] != _wait_mark(target, send["body"]):
+        del memory.backoff[slot]
         return False
     if now >= wait["until"]:
         return False
@@ -889,13 +1115,13 @@ def _waiting(profile, target, ep, now, memory):
     if not wait["said"]:
         # The reason is the wait's own: a notice built again after a 5xx has no error of its own yet,
         # and the note would read "after None".
-        note("[%s] backing off until %s after %s (%ds); the notice is kept"
-             % (profile, iso(wait["until"]), wait["reason"], wait["delay"]))
+        note("[%s] backing off%s until %s after %s (%ds); the notice is kept"
+             % (profile, _to(i, len(pending["sends"])), iso(wait["until"]), wait["reason"], wait["delay"]))
         wait["said"] = True
     return True
 
 
-def _set_wait(profile, target, pending, answer, now, memory):
+def _set_wait(profile, target, pending, i, answer, now, memory):
     """After a failed send: how long before the next attempt.
 
     - A refusal (``_refused``) or a 5xx waits: the answer's Retry-After when it gave one, else a
@@ -906,66 +1132,113 @@ def _set_wait(profile, target, pending, answer, now, memory):
     - No answer, an in-flight 409, a 408 and a 425 leave any wait as it was (an in-flight answer
       between two 5xx answers would otherwise restart the doubling, and a hanging provider would get
       a new key, a possible mail, every 260 s for hours). A 409 conflict and any other answer end
-      it: the next attempt is the next cycle. (A 2xx ends it in ``_send``.)
+      it: the next attempt is the next cycle. (A 2xx ends it in ``_send_all``.)
+
+    All of it per address: the wait is the ``i``-th address's, and holds no other.
     """
     status = answer.status
     if status is None or status in (408, 425) or (status == 409 and answer.code == "idempotency_in_flight"):
         return
+    send = pending["sends"][i]
+    slot = _slot(profile, send)
     if _refused(status):
         kind, cap = "refusal", BACKOFF_MAX_SECS
     elif 500 <= status < 600:
         kind, cap = "server", BACKOFF_5XX_MAX_SECS
     else:
-        memory.backoff.pop(profile, None)
+        memory.backoff.pop(slot, None)
         return
-    mark = _wait_mark(target, pending["payload"])
-    previous = memory.backoff.get(profile)
+    mark = _wait_mark(target, send["body"])
+    previous = memory.backoff.get(slot)
     if answer.retry_after is not None:
         delay = min(max(answer.retry_after, BACKOFF_FIRST_SECS) if kind == "server" else answer.retry_after, cap)
     elif previous is not None and previous["mark"] == mark and previous["kind"] == kind:
         delay = min(max(previous["delay"] * 2, BACKOFF_FIRST_SECS), cap)
     else:
         delay = BACKOFF_FIRST_SECS
-    memory.backoff[profile] = {"mark": mark, "kind": kind, "notice": pending["kind"], "until": int(now) + delay,
-                               "delay": delay, "reason": answer.detail, "said": False}
+    memory.backoff[slot] = {"mark": mark, "kind": kind, "notice": pending["kind"], "until": int(now) + delay,
+                            "delay": delay, "reason": answer.detail, "said": False}
 
 
-def _send(profile, target, state, ep, now, memory):
+def _ok(answer):
+    return answer.status is not None and 200 <= answer.status < 300
+
+
+def _send_all(profile, target, state, ep, now, memory):
+    """One request per address of the pending notice that has not had it, whose key is not spent and
+    which no wait holds (one request to every address would be refused whole when any one address
+    was suppressed). Then the episode advances on what came back."""
     pending = ep["pending"]
-    cid = pending["payload"]["client_id"]
-    answer = deliver(target, pending["payload"])
+    sends = pending["sends"]
+    n = len(sends)
+    answers = []
+    for i, send in enumerate(sends):
+        if send["done"] or send["spent"] or _waiting(profile, target, pending, i, now, memory):
+            continue
+        answers.append((i, deliver(target, send["body"])))
+    accepted = [(i, a) for i, a in answers if _ok(a)]
+    failed = [(i, a) for i, a in answers if not _ok(a)]
+    for i, answer in accepted:
+        sends[i]["done"] = True
+        memory.backoff.pop(_slot(profile, sends[i]), None)
+        note("[%s] %s notice delivered%s: %s (%s)"
+             % (profile, pending["kind"], _to(i, n), sends[i]["body"]["client_id"], answer.detail))
+    if accepted:
+        # A notice is delivered once any address has it: the episode advances then, once per notice,
+        # and the failing streak ends. A recovery closes the episode, which is kept only while the rest
+        # of its addresses still have the recovery to get.
+        if not pending["counted"]:
+            pending["counted"] = True
+            if pending["kind"] == "recovered":
+                ep["closed"] = True
+            else:
+                ep.update(sent=ep["sent"] + 1, last_kind=pending["kind"], last_sent=int(now))
+        ep.update(failing=0, failing_told=False, last_failure=None)
+    if failed:
+        # The streak is the EPISODE's: it survives a notice built again (a 409, a 5xx, a changed
+        # recipient), so a send path that keeps failing is told whatever happens to the notice it was
+        # failing on, and its last failure is kept with it for ``just status``. It counts cycles: one
+        # with any failed request and no delivery is one more in a row, however many addresses failed
+        # in it, so a one-address profile counts exactly as before.
+        ep["failing"] += 1
+        for i, answer in failed:
+            _failed(profile, target, ep, pending, i, answer, now, memory)
+        if ep["failing"] >= FAILURES_TOLD_AT and not ep["failing_told"]:
+            positions = [str(i + 1) for i, _a in failed]
+            who = "" if n == 1 else " (recipient%s %s of %d)" % ("s" if len(positions) > 1 else "",
+                                                                 ", ".join(positions), n)
+            last = failed[-1][1]
+            in_flight = last.status == 409 and last.code == "idempotency_in_flight"
+            try:
+                emit(profile, "error: darkseat: %s notice to the operator%s %s after %d attempts "
+                              "— last: %s; check darkseat.to, inbox_id and the api_key"
+                     % (pending["kind"], who, "not confirmed" if in_flight else "not delivered",
+                        ep["failing"], last.detail))
+                ep["failing_told"] = True
+            except OSError as e:
+                note("[%s] note: could not write the error line (%s)" % (profile, e))
+    if _settle(state, ep) is not None and not pending["counted"] and all(x["spent"] for x in sends):
+        # No address has it and no key is left: the next cycle builds it again under the next number,
+        # after the wait.
+        ep["pending"] = None
+
+
+def _failed(profile, target, ep, pending, i, answer, now, memory):
+    """One address's request failed: what becomes of its key."""
+    send = pending["sends"][i]
+    n = len(pending["sends"])
+    cid = send["body"]["client_id"]
     status, detail = answer.status, answer.detail
-    if status is not None and 200 <= status < 300:
-        memory.backoff.pop(profile, None)
-        note("[%s] %s notice delivered: %s (%s)" % (profile, pending["kind"], cid, detail))
-        if pending["kind"] == "recovered":
-            state["episode"] = None
-        else:
-            ep.update(sent=ep["sent"] + 1, last_kind=pending["kind"], last_sent=int(now), pending=None,
-                      failing=0, failing_told=False, last_failure=None)
-        return
     in_flight = status == 409 and answer.code == "idempotency_in_flight"
-    pending["attempts"] += 1
-    pending["last_error"] = detail
-    # The streak is the EPISODE's: it survives a notice built again (a 409, a 5xx, a changed
-    # recipient), so a send path that keeps failing is told whatever happens to the notice it was
-    # failing on, and its last failure is kept with it for ``just status``. An in-flight answer
-    # counts too, but is named as what it is: the first request with the key may be delivering right
-    # now, so it is not confirmed, not undelivered.
-    ep["failing"] += 1
+    send["attempts"] += 1
+    send["last_error"] = detail
+    # An in-flight answer counts in the streak too, but is named as what it is: the first request with
+    # the key may be delivering right now, so it is not confirmed, not undelivered.
     ep["last_failure"] = {"kind": pending["kind"], "detail": detail}
-    note("[%s] %s notice %s (attempt %d, %d in a row): %s — %s"
-         % (profile, pending["kind"], "in flight, not confirmed" if in_flight else "NOT delivered",
-            pending["attempts"], ep["failing"], cid, detail))
-    if ep["failing"] >= FAILURES_TOLD_AT and not ep["failing_told"]:
-        try:
-            emit(profile, "error: darkseat: %s notice to the operator %s after %d attempts "
-                          "— last: %s; check darkseat.to, inbox_id and the api_key"
-                 % (pending["kind"], "not confirmed" if in_flight else "not delivered", ep["failing"], detail))
-            ep["failing_told"] = True
-        except OSError as e:
-            note("[%s] note: could not write the error line (%s)" % (profile, e))
-    _set_wait(profile, target, pending, answer, now, memory)
+    note("[%s] %s notice %s%s (attempt %d, %d in a row): %s — %s"
+         % (profile, pending["kind"], "in flight, not confirmed" if in_flight else "NOT delivered", _to(i, n),
+            send["attempts"], ep["failing"], cid, detail))
+    _set_wait(profile, target, pending, i, answer, now, memory)
     # The in-flight clock is reset only by an answer that shows the key is free: a 422. The API
     # answers a same-body retry with a 422 only once the key's earlier request has finished and
     # released it (a list block, or a provider refusal it recognizes), so a later in-flight answer is
@@ -974,7 +1247,7 @@ def _send(profile, target, state, ep, now, memory):
     # a 429, a 408, a 425 or another refusal says nothing about whether the request is still running,
     # and leaves the clock. Otherwise it ends with the key: delivered, or built again.
     if status == 422:
-        pending["in_flight_since"] = None
+        send["in_flight_since"] = None
     if status is None:
         # No answer (a timeout, a network error): the request may have reached the API and may still
         # be running, and a retry with the SAME key is the safe way to learn what became of it.
@@ -984,22 +1257,22 @@ def _send(profile, target, state, ep, now, memory):
         # out and is still going a minute or more later. The API replays its answer once it finishes,
         # so the SAME key goes again next cycle, and a new key could send the mail twice. Past
         # IN_FLIGHT_STUCK_SECS (the safety net: the API described above leaves no key in flight for
-        # long), the notice is built again.
-        if pending["in_flight_since"] is None:
-            pending["in_flight_since"] = int(now)
-        if now - pending["in_flight_since"] >= IN_FLIGHT_STUCK_SECS:
+        # long), the key is spent, and the notice is built again for this address.
+        if send["in_flight_since"] is None:
+            send["in_flight_since"] = int(now)
+        if now - send["in_flight_since"] >= IN_FLIGHT_STUCK_SECS:
             note("[%s] %s has been in flight for %s: it is not finishing; the next cycle builds the "
                  "notice again under a new key, which may send it twice" % (profile, cid, span(
-                     now - pending["in_flight_since"])))
-            ep["pending"] = None
+                     now - send["in_flight_since"])))
+            send["spent"] = True
         return
     if status == 409:
         # ``idempotency_conflict``, or a 409 with no readable code: the key is held for another
         # body, which this code never sends under one key. Retrying it can only fail again, so the
-        # notice is built anew under the next number.
+        # key is spent, and the notice is built anew for this address under the next number.
         note("[%s] %s is held for another body (409 %s): the next cycle builds the notice again"
              % (profile, cid, answer.code or "without a readable code"))
-        ep["pending"] = None
+        send["spent"] = True
         return
     if 500 <= status < 600:
         # A send whose outcome the API cannot know stores its 502 on the key, marked
@@ -1009,13 +1282,16 @@ def _send(profile, target, state, ep, now, memory):
         # replay (a gateway page, an unstored 500 or 503), even after a timeout: it gets one same-key
         # retry, which replays a 2xx the timed-out request did get (spending the key there would send
         # a second mail). Either way the next attempt waits (``_set_wait``); a rebuilt notice may send
-        # the mail twice, if the first did go out, and a duplicate beats an alarm that never fires.
-        spent = answer.outcome == "unknown" or pending["fivexx"]
-        pending["fivexx"] += 1
+        # the mail twice, if the first did go out, and a duplicate beats an alarm that never fires. A
+        # spent key is this address's alone: the next cycle builds the notice again for it
+        # (``check_profile``), or, when no address has it and no key is left, for all of them
+        # (``_send_all``).
+        spent = answer.outcome == "unknown" or send["fivexx"]
+        send["fivexx"] += 1
         if spent:
             note("[%s] %s cannot deliver (%s): the notice is built again under the next number after "
                  "the wait, which may send it twice" % (profile, cid, detail))
-            ep["pending"] = None
+            send["spent"] = True
 
 
 def run_cycle(config, now, memory):

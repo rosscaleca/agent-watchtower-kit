@@ -22,6 +22,8 @@ No live files: ``LOG_DIR``, ``STATE_ROOT``, ``STATE_DIR`` and ``CONFIG_PATH`` po
 import copy
 import email.message
 import email.utils
+import errno
+import hashlib
 import io
 import json
 import os
@@ -470,7 +472,8 @@ class Delivery(Base):
         self.cycle(t1)
         ep = self.episode()
         self.assertEqual((ep["sent"], ep["last_kind"], ep["last_sent"]), (0, None, None))
-        self.assertEqual((ep["pending"]["attempts"], ep["pending"]["last_error"]), (1, "HTTP 503"))
+        (send,) = ep["pending"]["sends"]        # one address, one request
+        self.assertEqual((send["attempts"], send["last_error"]), (1, "HTTP 503"))
         self.assertEqual(self.cycle(t1 + 60), [], "inside the 5xx wait")
         self.cycle(t1 + dw.BACKOFF_FIRST_SECS)
         first, second = self.opener.sent
@@ -2015,7 +2018,7 @@ class StatusThroughAnOutage(Base):
         self.assertIsNone(self.episode()["pending"], "the key the second 502 spent")
         self.assertEqual(dw.status_line(path), want)
         self.cycle(t1 + 180)                 # the third notice is built, and waits with no attempts
-        self.assertEqual(self.episode()["pending"]["attempts"], 0)
+        self.assertEqual(self.episode()["pending"]["sends"][0]["attempts"], 0)
         self.assertEqual(dw.status_line(path), want)
         self.cycle(t1 + 360)
         self.assertEqual(dw.status_line(path), "DARK since %s, 1 notice(s) delivered" % ts(t1))
@@ -2353,6 +2356,569 @@ class OwnFailureWaits(Base):
         self.dark_at(t1)
         self.opener.outcomes = [http_error(503), api_error(409, "idempotency_conflict"), http_error(503), 201]
         self.assertEqual(self._attempts(t1, 7), [(0, "dark1"), (120, "dark1"), (180, "dark2"), (300, "dark2")])
+
+
+# ------------------------------------------------------------------------------------------------
+# A full disk must not stop the alarm.
+# ------------------------------------------------------------------------------------------------
+
+def enospc():
+    return OSError(errno.ENOSPC, "No space left on device")
+
+
+class FullStream(object):
+    """stdout on a full disk: every write and every flush raises ENOSPC, as launchd's log file does."""
+
+    def __init__(self):
+        self.tries = 0
+
+    def write(self, text):
+        self.tries += 1
+        raise enospc()
+
+    def flush(self):
+        raise enospc()
+
+
+class FullDisk(object):
+    """``open`` as the daemon module sees it, on a disk that refuses writes: reading still works, and
+    opening anything to write or append raises ENOSPC while ``full`` is set."""
+
+    def __init__(self, full=True):
+        self.full, self.refused = full, 0
+        self.real = open
+
+    def __call__(self, path, mode="r", *args, **kwargs):
+        if self.full and any(c in mode for c in "wax+"):
+            self.refused += 1
+            raise enospc()
+        return self.real(path, mode, *args, **kwargs)
+
+
+class DiskFull(Base):
+    """A full disk must not stop the alarm: the daemon log (stdout), the state file and the profile log
+    are all on it, and no refused write may end the cycle, or the daemon, before the mail goes."""
+
+    def _real_note_on(self, stream):
+        """The daemon's own ``note``, printing to ``stream``."""
+        for patch in (mock.patch.object(dw, "note", REAL_NOTE), mock.patch.object(sys, "stdout", stream)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_note_swallows_a_full_disk_and_a_closed_stream(self):
+        stream = FullStream()
+        with mock.patch.object(sys, "stdout", stream):
+            REAL_NOTE("[acme] dark: a line the disk refuses")
+        self.assertEqual(stream.tries, 1)
+
+        class AsciiOnFullDisk(FullStream):
+            """Cannot encode the line, and then cannot write its ascii() either."""
+            def write(self, text):
+                self.tries += 1
+                text.encode("ascii")         # UnicodeEncodeError for the line itself
+                raise enospc()               # and the ascii() fallback meets the full disk
+        stream = AsciiOnFullDisk()
+        with mock.patch.object(sys, "stdout", stream):
+            REAL_NOTE("[acme] café")
+        self.assertEqual(stream.tries, 2, "the fallback was tried, and its refusal swallowed")
+        closed = io.StringIO()
+        closed.close()
+        with mock.patch.object(sys, "stdout", closed):
+            REAL_NOTE("[acme] a closed stream")
+
+    def test_note_still_prints_what_the_stream_cannot_encode_as_ascii(self):
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii")
+        with mock.patch.object(sys, "stdout", stream):
+            REAL_NOTE("[acme] café")
+        stream.flush()
+        self.assertEqual(raw.getvalue(), b"'[acme] caf\\xe9'\n")
+        stream.detach()
+
+    def test_stdout_refusing_every_write_still_sends(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        stream = FullStream()
+        self._real_note_on(stream)
+        sent = self.cycle(t1)                    # "episode opened" is the first line refused
+        self.assertEqual([b["client_id"] for b in sent], ["wt-darkseat-acme-%d-dark1" % t1])
+        self.assertGreater(stream.tries, 0, "the daemon did try to log")
+        self.assertEqual(self.episode()["sent"], 1)
+
+    def test_a_cycle_that_fails_on_a_full_disk_does_not_end_the_daemon(self):
+        """A raise inside the cycle is caught per profile, and a catch whose own note raised again
+        would go out of run_cycle and main."""
+        self._real_note_on(FullStream())
+        with mock.patch.object(dw, "survey", side_effect=RuntimeError("boom")):
+            dw.run_cycle(self.config, T0, self.memory)          # does not raise
+
+    def test_main_keeps_running_and_sends_with_stdout_and_the_state_file_full(self):
+        with open(self.config_path, "w") as fh:
+            json.dump(self.config, fh)
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self._real_note_on(FullStream())
+        clock = iter([t1, t1 + 60, t1 + 120])
+        slept = []
+
+        def sleep(secs):
+            slept.append(secs)
+            if len(slept) == 3:
+                raise KeyboardInterrupt
+        fake_time = mock.Mock()
+        fake_time.sleep.side_effect = sleep
+        fake_time.time.side_effect = lambda: next(clock)
+        disk = FullDisk()
+        with mock.patch.object(dw, "time", fake_time), mock.patch.object(dw, "open", disk, create=True):
+            with self.assertRaises(KeyboardInterrupt):
+                dw.main()                       # the start line is refused, and main goes on
+        self.assertEqual(slept, [dw.POLL_SECS] * 3, "three cycles, so the daemon never exited")
+        self.assertEqual(len(self.opener.sent), 1, "the mail went, once, though nothing could be written")
+        self.assertGreater(disk.refused, 0)
+        self.assertFalse(os.path.exists(dw.state_path(PROFILE)))
+
+    def test_a_state_file_refused_before_the_send_still_sends(self):
+        """ENOSPC on the save of the onset and of the built notice, both before the request."""
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        disk = FullDisk()
+        seen = {}
+        self.opener.on_open = lambda: seen.setdefault("refused_before", disk.refused)
+        with mock.patch.object(dw, "open", disk, create=True):
+            sent = self.cycle(t1)
+        self.assertEqual(len(sent), 1)
+        self.assertGreaterEqual(seen["refused_before"], 2, "the onset's save and the notice's were refused")
+        self.assertTrue(any("state not saved" in n and "No space left" in n for n in self.notes), self.notes)
+
+    def test_a_state_file_refused_after_the_send_keeps_the_mail_and_may_send_it_again_later(self):
+        """The 2xx's save is refused: the mail has gone, memory knows it, and nothing is sent twice
+        while the daemon runs. After a restart the file still holds the notice as built, so it goes
+        again under the same key and bytes, which the API answers from its record of the key: a
+        possible duplicate later, never no mail now."""
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        disk = FullDisk(full=False)
+        self.opener.on_open = lambda: setattr(disk, "full", True)       # full from the request on
+        with mock.patch.object(dw, "open", disk, create=True):
+            self.cycle(t1)
+            self.assertEqual(self.cycle(t1 + 60), [], "memory knows it went")
+            self.assertEqual(self.cycle(t1 + 120), [])
+        self.assertGreater(disk.refused, 0)
+        self.assertIsNotNone(self.episode()["pending"], "the file holds the notice as built, unsent")
+        self.opener.on_open = None
+        self.restart()
+        self.cycle(t1 + 180)
+        first, second = self.opener.sent
+        self.assertEqual(second["data"], first["data"])
+        self.assertEqual(second["headers"]["idempotency-key"], first["headers"]["idempotency-key"])
+
+    def test_a_refused_error_line_does_not_stop_the_retries(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self._real_note_on(FullStream())
+        self.opener.outcomes = [urllib.error.URLError("down") for _ in range(4)] + [201]
+        path = os.path.join(self.logs, "acme-darkseat.log")
+        disk = FullDisk()
+        with mock.patch.object(dw, "open", disk, create=True):
+            for k in range(4):
+                self.cycle(t1 + 60 * k)          # the error line is due at the third, and refused
+        self.assertFalse(os.path.exists(path))
+        self.cycle(t1 + 240)                     # the disk has room again: a 2xx, the streak ends
+        self.assertEqual(len(self.opener.sent), 5)
+        self.assertEqual(self.episode()["sent"], 1)
+
+
+# ------------------------------------------------------------------------------------------------
+# One refused address must not stop the alarm for everyone.
+# ------------------------------------------------------------------------------------------------
+
+GOOD = "operator@acme.example"
+SUPPRESSED = "bounced@acme.example"
+
+
+def tag(address):
+    return hashlib.sha256(address.lower().encode("utf-8")).hexdigest()[:10]
+
+
+def suppressed_422():
+    return api_error(422, "recipient_suppressed")
+
+
+class InboxSuppression(FakeOpener):
+    """The Inbox API with an address on its suppression list (it puts one there by itself after a hard
+    bounce or a complaint): it refuses a WHOLE send whose ``to`` names a suppressed address, with a 422
+    that releases the key, and accepts any other. ``mails`` counts the mails it sent, per address."""
+
+    def __init__(self, suppressed=(SUPPRESSED,)):
+        FakeOpener.__init__(self)
+        self.suppressed = {a.lower() for a in suppressed}
+        self.mails = {}
+
+    def open(self, req, timeout=None):
+        to = json.loads(req.data.decode("utf-8"))["to"]
+        if any(a.lower() in self.suppressed for a in to):
+            self.outcomes = [suppressed_422()]
+        else:
+            self.outcomes = [201]
+            for a in to:
+                self.mails[a] = self.mails.get(a, 0) + 1
+        return FakeOpener.open(self, req, timeout)
+
+
+class PerAddress(Base):
+    """Each address gets its own request, under its own key; a notice counts as delivered once any
+    address has it; an address that has it is never sent it again."""
+
+    def setUp(self):
+        Base.setUp(self)
+        self.block["to"] = [GOOD, SUPPRESSED]
+
+    def use(self, opener):
+        self.opener = opener
+        patch = mock.patch.object(dw, "OPENER", opener)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _by(self, sent):
+        return {tuple(r["body"]["to"]): r for r in sent}
+
+    def test_two_good_addresses_get_two_requests_under_distinct_stable_keys(self):
+        self.block["to"] = [GOOD, "Second@Acme.Example"]
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        base = "wt-darkseat-acme-%d-dark1" % t1
+        self.assertEqual([r["body"]["to"] for r in self.opener.sent], [[GOOD], ["Second@Acme.Example"]])
+        keys = [r["headers"]["idempotency-key"] for r in self.opener.sent]
+        self.assertEqual(keys, [base + "-" + tag(GOOD), base + "-" + tag("second@acme.example")])
+        self.assertEqual(len(set(keys)), 2)
+        for r in self.opener.sent:
+            self.assertEqual(r["body"]["client_id"], r["headers"]["idempotency-key"])
+            self.assertNotIn("@", r["headers"]["idempotency-key"])
+            self.assertNotIn("operator", r["headers"]["idempotency-key"].lower())
+            self.assertNotIn("second", r["headers"]["idempotency-key"].lower())
+            self.assertEqual(r["body"]["subject"], self.opener.sent[0]["body"]["subject"])
+        ep = self.episode()
+        self.assertEqual((ep["sent"], ep["pending"]), (1, None), "one notice, delivered once, counted once")
+
+    def test_the_tag_is_of_the_address_in_lower_case(self):
+        self.assertEqual(dw.address_tag("Operator@Acme.EXAMPLE"), tag(GOOD))
+        self.assertEqual(dw.address_tag(" operator@acme.example "), tag(GOOD))
+        self.assertEqual(len(dw.address_tag(GOOD)), 10)
+        self.assertNotEqual(dw.address_tag(GOOD), dw.address_tag(SUPPRESSED))
+
+    def test_an_address_named_twice_is_sent_once(self):
+        self.assertEqual(dw.recipients({"to": [GOOD, "OPERATOR@acme.example", " ", SUPPRESSED]}), [GOOD, SUPPRESSED])
+
+    def test_one_address_keeps_the_notices_own_key_and_bytes(self):
+        """One address: the request is the notice as it always was, so nothing changes for a
+        one-address profile, and a notice saved before the upgrade finishes under its key."""
+        self.block["to"] = [GOOD]
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        (req,) = self.opener.sent
+        self.assertEqual(req["headers"]["idempotency-key"], "wt-darkseat-acme-%d-dark1" % t1)
+        self.assertEqual(sorted(req["body"]), ["client_id", "from_display_name", "subject", "text", "to"])
+        self.assertEqual(req["body"]["to"], [GOOD])
+
+    def test_one_good_and_one_suppressed_address_delivers_to_the_good_one(self):
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.assertEqual(self.opener.mails, {GOOD: 1})
+        ep = self.episode()
+        self.assertEqual((ep["sent"], ep["last_kind"], ep["last_sent"]), (1, "dark", t1), "delivered: counted")
+        self.assertEqual([x["done"] for x in ep["pending"]["sends"]], [True, False])
+        # The old shape, one request to both, is what this API refuses whole.
+        target = dw.send_target(self.config["profiles"][PROFILE])
+        both = dict(ep["pending"]["payload"])
+        self.assertEqual(dw.deliver(target, both).status, 422)
+
+    def test_a_day_with_one_good_and_one_suppressed_address(self):
+        """A 24-hour simulation: a seat dark all day, one good address and one suppressed. One request
+        to both would deliver nothing. Here the good address gets the dark notice and a reminder every
+        renotify window; the suppressed one is refused each time, backing off to the 30-minute cap, and
+        is told by position, never by address."""
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        good, refused = [], []
+        for k in range(24 * 60):
+            before = len(self.opener.sent)
+            self.cycle(t1 + 60 * k)
+            for r in self.opener.sent[before:]:
+                (good if r["body"]["to"] == [GOOD] else refused).append((60 * k, r["body"]["client_id"]))
+        self.assertEqual([t for t, _ in good], [0, RENOTIFY, 2 * RENOTIFY, 3 * RENOTIFY])
+        self.assertEqual([cid.split("-")[-2] for _, cid in good], ["dark1", "reminder2", "reminder3", "reminder4"])
+        self.assertEqual(self.opener.mails, {GOOD: 4})
+        gaps = [b - a for (a, _), (b, _) in zip(refused, refused[1:])]
+        self.assertEqual(gaps[:4], [120, 240, 480, 960])
+        self.assertTrue(all(g <= dw.BACKOFF_MAX_SECS for g in gaps), gaps)
+        self.assertGreaterEqual(len(refused), 40, "never given up")
+        self.assertEqual(self.episode()["sent"], 4)
+        row = dw.status_line(dw.state_path(PROFILE))
+        self.assertTrue(row.startswith("DARK since %s, 4 notice(s) delivered; reminder notice delivered to 1 of 2 "
+                                       "recipients, NOT to recipient 2 (" % ts(t1)), row)
+        self.assertIn("last: HTTP 422 recipient_suppressed)", row)
+        with open(os.path.join(self.logs, "acme-darkseat.log")) as fh:
+            told = fh.read().splitlines()
+        self.assertEqual(len(told), 4, "told once per streak, and each delivery to the good one ends a streak")
+        self.assertTrue(told[0].startswith("error: darkseat: dark notice to the operator (recipient 2 of 2) not "
+                                           "delivered after 3 attempts — last: HTTP 422 recipient_suppressed;"),
+                        told[0])
+        for text in [row] + told + self.notes:
+            for address in (GOOD, SUPPRESSED, "bounced", "operator@"):
+                self.assertNotIn(address, text)
+        self.assertTrue(any("NOT delivered to recipient 2 of 2" in n for n in self.notes), self.notes[:5])
+
+    def test_a_retry_after_partial_success_sends_only_the_failed_address(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [201, http_error(503), 201]
+        self.cycle(t1)
+        first = self._by(self.opener.sent)
+        self.assertEqual(self.cycle(t1 + 60), [], "the failed address waits out its 5xx")
+        self.cycle(t1 + dw.BACKOFF_FIRST_SECS)
+        retry = self.opener.sent[2:]
+        self.assertEqual([r["body"]["to"] for r in retry], [[SUPPRESSED]])
+        self.assertEqual(retry[0]["data"], first[(SUPPRESSED,)]["data"], "its one same-key retry, same bytes")
+        ep = self.episode()
+        self.assertEqual((ep["sent"], ep["pending"]), (1, None), "counted once, now complete")
+        self.assertEqual(self.cycle(t1 + 600), [])
+
+    def test_a_spent_key_is_built_again_for_its_address_alone(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [201, marked_502(), 201]
+        self.cycle(t1)
+        self.assertEqual(self.cycle(t1 + 60), [], "inside the 5xx wait")
+        (body,) = self.cycle(t1 + dw.BACKOFF_FIRST_SECS)
+        self.assertEqual(body["to"], [SUPPRESSED])
+        self.assertEqual(body["client_id"], "wt-darkseat-acme-%d-dark2-%s" % (t1, tag(SUPPRESSED)),
+                         "the next number, for that address only")
+        self.assertEqual(self.episode()["sent"], 1)
+
+    def test_a_spent_key_does_not_wait_for_another_address_still_refused(self):
+        """Neither address has it yet: one key is spent by a marked 502, the other is refused. The spent
+        one is built again on its own and delivered, rather than wait for the refusal to end."""
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [marked_502(), api_error(422, "recipient_suppressed", retry_after=600), 201]
+        self.cycle(t1)
+        sent = self.cycle(t1 + dw.BACKOFF_FIRST_SECS)
+        self.assertEqual([(b["to"], b["client_id"][-16:]) for b in sent], [([GOOD], "dark2-" + tag(GOOD))])
+        self.assertEqual(self.episode()["sent"], 1)
+
+    def test_a_key_still_alive_is_kept_when_another_is_built_again(self):
+        """One key is spent (a marked 502), the other got no answer: the second may have gone, so it
+        keeps its key and bytes (a new key could send it twice), while the first is built again."""
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [marked_502(), socket.timeout("timed out"), 201, 201]
+        self.cycle(t1)
+        first = self._by(self.opener.sent)
+        (retry,) = self.cycle(t1 + 60)
+        self.assertEqual(retry["client_id"], first[(SUPPRESSED,)]["body"]["client_id"])
+        self.assertEqual(self.opener.sent[-1]["data"], first[(SUPPRESSED,)]["data"])
+        (rebuilt,) = self.cycle(t1 + dw.BACKOFF_FIRST_SECS)
+        self.assertEqual(rebuilt["client_id"], "wt-darkseat-acme-%d-dark2-%s" % (t1, tag(GOOD)))
+        self.assertIsNone(self.episode()["pending"])
+
+    def test_keys_and_bytes_are_stable_across_a_restart(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [201, socket.timeout("timed out"), 201]
+        self.cycle(t1)
+        before = self._by(self.opener.sent)
+        self.restart()
+        (body,) = self.cycle(t1 + 60)
+        retry = self.opener.sent[-1]
+        self.assertEqual(body["to"], [SUPPRESSED], "the delivered address is not sent again")
+        self.assertEqual(retry["data"], before[(SUPPRESSED,)]["data"])
+        self.assertEqual(retry["headers"]["idempotency-key"], before[(SUPPRESSED,)]["headers"]["idempotency-key"])
+        self.assertEqual(self.episode()["sent"], 1)
+
+    def test_one_addresss_wait_never_holds_another(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)                                        # both delivered
+        self.act()
+        self.opener.outcomes = [api_error(401, "unauthorized"), 201]
+        self.cycle(t1 + 60)                                   # recovery: refused to the first, delivered to the second
+        self.assertIsNotNone(self.episode(), "kept while the first address still has the recovery to get")
+        self.assertTrue(self.episode()["closed"])
+        self.log("inbox", mail(T0))                           # dark again: a new episode, to both
+        self.opener.outcomes = []
+        sent = self.cycle(t1 + 120)
+        self.assertEqual([b["to"] for b in sent], [[SUPPRESSED]], "the first address waits out its refusal")
+        self.assertEqual(sent[0]["client_id"], "wt-darkseat-acme-%d-dark1-%s" % (t1 + 120, tag(SUPPRESSED)))
+        (late,) = self.cycle(t1 + 60 + dw.BACKOFF_FIRST_SECS)
+        self.assertEqual(late["to"], [GOOD])
+
+    def test_a_recovery_delivered_to_one_closes_the_episode_and_the_rest_keeps_trying(self):
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.act()
+        self.cycle(t1 + 60)
+        self.assertEqual(self.opener.mails, {GOOD: 2})
+        ep = self.episode()
+        self.assertTrue(ep["closed"])
+        self.assertEqual(ep["sent"], 1, "a recovery is not counted among the notices")
+        self.assertEqual(dw.status_line(dw.state_path(PROFILE)),
+                         "clear again; recovery notice delivered to 1 of 2 recipients, NOT to recipient 2 (1 failed "
+                         "in a row, last: HTTP 422 recipient_suppressed); was dark since %s, 1 notice(s) delivered"
+                         % ts(t1))
+        self.opener.suppressed = set()                        # lifted
+        # Its wait doubled across the notices: 120 s after the dark notice's refusal, 240 s after this one.
+        self.assertEqual(self.cycle(t1 + 60 + 2 * dw.BACKOFF_FIRST_SECS - 60), [])
+        (body,) = self.cycle(t1 + 60 + 2 * dw.BACKOFF_FIRST_SECS)
+        self.assertEqual((body["to"], body["client_id"][-10 - 11:-11]), ([SUPPRESSED], "recovered2"))
+        self.assertIsNone(self.episode(), "every address has it: the episode is gone")
+        self.assertEqual(self.opener.mails, {GOOD: 2, SUPPRESSED: 1})
+
+    def test_dark_again_after_a_partial_recovery_is_a_new_episode(self):
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.act()
+        self.cycle(t1 + 60)
+        self.log("inbox", mail(T0))
+        sent = self.cycle(t1 + 600)
+        self.assertEqual([b["client_id"] for b in sent if b["to"] == [GOOD]],
+                         ["wt-darkseat-acme-%d-dark1-%s" % (t1 + 600, tag(GOOD))])
+        ep = self.episode()
+        self.assertEqual((ep["onset"], ep["sent"], ep["closed"]), (t1 + 600, 1, False))
+        self.assertTrue(any("goes no further: the profile is dark again" in n for n in self.notes), self.notes)
+
+    def test_the_rest_of_a_notice_gives_way_to_the_next_one_due(self):
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.opener.suppressed = set()
+        self.opener.outcomes = []
+        sent = self.cycle(t1 + RENOTIFY)
+        self.assertEqual([b["client_id"].split("-")[-2] for b in sent], ["reminder2", "reminder2"],
+                         "the reminder goes to both; the suppressed address's dark1 goes no further")
+        self.assertEqual(self.opener.mails, {GOOD: 2, SUPPRESSED: 1})
+        self.assertEqual(self.episode()["sent"], 2)
+
+    def test_a_corrected_address_gets_the_notice_and_the_one_that_had_it_does_not(self):
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.block["to"] = [GOOD, "fixed@acme.example"]
+        (body,) = self.cycle(t1 + 60)
+        self.assertEqual(body["to"], ["fixed@acme.example"])
+        self.assertEqual(body["client_id"], "wt-darkseat-acme-%d-dark2-%s" % (t1, tag("fixed@acme.example")))
+        self.assertEqual(self.opener.mails, {GOOD: 1, "fixed@acme.example": 1})
+        ep = self.episode()
+        self.assertEqual((ep["sent"], ep["pending"]), (1, None))
+
+    def test_removing_the_refused_address_completes_the_notice(self):
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.block["to"] = [GOOD]
+        self.assertEqual(self.cycle(t1 + 60), [], "the one address left already has it")
+        self.assertIsNone(self.episode()["pending"])
+        self.assertEqual(dw.status_line(dw.state_path(PROFILE)), "DARK since %s, 1 notice(s) delivered" % ts(t1))
+
+    def test_both_failing_counts_one_attempt_a_cycle(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [urllib.error.URLError("down") for _ in range(6)]
+        path = os.path.join(self.logs, "acme-darkseat.log")
+        for k in range(2):
+            self.cycle(t1 + 60 * k)
+        self.assertFalse(os.path.exists(path), "two cycles are two attempts, not four")
+        self.cycle(t1 + 120)
+        with open(path) as fh:
+            (line,) = fh.read().splitlines()
+        self.assertIn("dark notice to the operator (recipients 1, 2 of 2) not delivered after 3 attempts", line)
+        self.assertEqual(dw.status_line(dw.state_path(PROFILE)),
+                         "DARK since %s, 0 notice(s) delivered; dark notice NOT delivered (3 failed in a row, last: "
+                         "network error (str: down))" % ts(t1))
+
+
+class UpgradeFromOneRequestPerNotice(Base):
+    """A state file written by an older build, before per-address sends: the pending notice is one
+    request to every address, under the notice's own key, with the key's state on the notice."""
+
+    def _legacy(self, t1, to, **key_state):
+        onset = int(t1 - 600)
+        payload = {"to": to, "subject": "[Watchtower] acme: wakes unhandled for 2h 0m", "text": "built before\n",
+                   "client_id": "wt-darkseat-acme-%d-dark1" % onset, "from_display_name": "Watchtower"}
+        pending = {"kind": "dark", "seq": 1, "attempts": 1, "last_error": "send error (timeout)",
+                   "in_flight_since": None, "fivexx": 0, "payload": payload}
+        pending.update(key_state)
+        os.makedirs(os.path.dirname(dw.state_path(PROFILE)), exist_ok=True)
+        with open(dw.state_path(PROFILE), "w") as fh:
+            json.dump({"since": ts(t1 - 60), "build": {}, "episode": {
+                "onset": onset, "oldest": ts(T0), "seq": 1, "sent": 0, "last_kind": None, "last_sent": None,
+                "failing": 1, "failing_told": False,
+                "last_failure": {"kind": "dark", "detail": "send error (timeout)"}, "pending": pending}}, fh)
+        return onset, payload
+
+    def test_a_one_address_notice_finishes_under_its_key_and_bytes(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        onset, payload = self._legacy(t1, ["operator@acme.example"])
+        self.cycle(t1)
+        (req,) = self.opener.sent
+        self.assertEqual(req["data"], json.dumps(payload).encode("utf-8"), "the bytes the older build sent")
+        self.assertEqual(req["headers"]["idempotency-key"], payload["client_id"])
+        ep = self.episode()
+        self.assertEqual((ep["sent"], ep["pending"], ep["seq"]), (1, None, 1))
+
+    def test_its_key_state_comes_along(self):
+        """A legacy first unmarked 5xx: the next 5xx on the key spends it, as before the upgrade."""
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        onset, payload = self._legacy(t1, ["operator@acme.example"], fivexx=1, last_error="HTTP 503")
+        self.opener.outcomes = [http_error(503), 201]
+        self.cycle(t1)
+        self.assertIsNone(self.episode()["pending"], "spent: its second 5xx")
+        self.assertEqual(self.episode()["failing"], 2, "the streak came along too")
+        (body,) = self.cycle(t1 + dw.BACKOFF_FIRST_SECS)
+        self.assertEqual(body["client_id"], "wt-darkseat-acme-%d-dark2" % onset)
+
+    def test_a_many_address_notice_is_built_again_per_address_under_the_next_number(self):
+        t1 = T0 + AFTER
+        self.block["to"] = [GOOD, SUPPRESSED]
+        self.dark_at(t1)
+        onset, _payload = self._legacy(t1, [GOOD, SUPPRESSED])
+        sent = self.cycle(t1)
+        self.assertEqual([(b["to"], b["client_id"]) for b in sent],
+                         [([GOOD], "wt-darkseat-acme-%d-dark2-%s" % (onset, tag(GOOD))),
+                          ([SUPPRESSED], "wt-darkseat-acme-%d-dark2-%s" % (onset, tag(SUPPRESSED)))])
+        self.assertTrue(any("saved before per-address sends, to 2 recipients" in n for n in self.notes), self.notes)
+        self.assertFalse([n for n in self.notes if "@" in n], "no address in a note")
+        self.assertEqual(self.episode()["sent"], 1)
+
+    def test_a_one_address_notice_in_flight_keeps_its_clock(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        onset, _payload = self._legacy(t1, ["operator@acme.example"], in_flight_since=int(t1 - dw.IN_FLIGHT_STUCK_SECS))
+        self.opener.outcomes = [api_error(409, "idempotency_in_flight"), 201]
+        self.cycle(t1)
+        self.assertIsNone(self.episode()["pending"], "past the bound counted from before the upgrade")
+        (body,) = self.cycle(t1 + 60)
+        self.assertEqual(body["client_id"], "wt-darkseat-acme-%d-dark2" % onset)
+
+    def test_the_status_row_reads_a_legacy_file(self):
+        t1 = T0 + AFTER
+        self._legacy(t1, ["operator@acme.example"])
+        self.assertEqual(dw.status_line(dw.state_path(PROFILE)),
+                         "DARK since %s, 0 notice(s) delivered; dark notice NOT delivered (1 failed in a row, last: "
+                         "send error (timeout))" % ts(int(t1 - 600)))
 
 
 if __name__ == "__main__":
