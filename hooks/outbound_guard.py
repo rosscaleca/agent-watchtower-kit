@@ -20,12 +20,13 @@ numbers, the owner addresses, the caps) is in the HOST config, never in files th
 can edit, and the hook reads nothing from the seat's ``context/``. It also refuses (denies
 send-shaped tools) when the host config sits inside any configured seat root or is writable by
 group or others. That is a tripwire, not a wall: it stops a confused or injected agent, and makes a
-deliberate bypass a visible edit. To raise the bar, the CONFIG file and its directory must not be
-writable by the agent's OS user (owned by another user, say). The state directory must stay
+deliberate bypass a visible edit. To raise the bar, make the CONFIG file and its directory
+unwritable by the agent's OS user (owned by another user, say). The state directory must stay
 writable: the hook runs as that same user, and denies every text when it cannot record one.
 Claude Code permission deny rules are a second layer, not a wall: ``Edit(~/.config/...)`` or
 ``Edit(//abs/path)`` (an Edit rule covers the Write tool too; a ``Write(path)`` rule never matches,
-and a single-slash ``Edit(/abs/path)`` is anchored at the project and protects nothing).
+and a single-slash ``Edit(/abs/path)`` is anchored at the settings file's own location, which
+for ``~/.claude/settings.json`` is ``~/.claude/``, so it protects nothing).
 
 Host config (``--config``, an absolute path; JSON)::
 
@@ -40,29 +41,39 @@ Host config (``--config``, an absolute path; JSON)::
 
 ``deny`` and ``send[].tool`` match the full tool name with ``fnmatchcase``, both lowercased;
 ``allow`` names exact tools, compared lowercased. The seat is the longest root containing the
-event's ``cwd`` (realpath). Rules:
+session's project root, ``$CLAUDE_PROJECT_DIR`` (realpath), which Claude Code sets for a hook to
+the directory the session started in. Never the event's ``cwd``: that follows the agent's own
+``cd``, into another seat's directory included. With the variable unset, empty or not absolute
+there is no seat, so a tool with a send rule is denied. Rules:
 
 * always denied, config or not, and whatever ``allow`` says: campaign, bulk, broadcast and
   subscribe tools. The built-in lists match the tool part of an ``mcp__<server>__<tool>`` name
-  (everything after the server, so ``send__now`` counts) lowercased with ``_`` and ``-`` removed,
-  so ``BulkSend`` and ``send-campaign`` are caught and the server name is ignored;
+  (everything after the first ``__`` past ``mcp__``, so ``send__now`` counts) lowercased with
+  ``_`` and ``-`` removed, so ``BulkSend`` and ``send-campaign`` are caught whatever the server is
+  called. A server name that itself holds ``__`` has its tail judged as tool name too: that
+  over-denies (``mcp__acme__bulk__list`` is refused), never under-denies;
 * a send-shaped tool (``send``, ``sms``, ``textmessage``, ``reply``, ``forward``, ``routing``) with
   no send rule is denied, unless ``allow`` names it exactly. The substring heuristic has false
   positives (``get_sender_profile``); ``allow`` is the escape hatch for a read tool;
 * any ``tool_input`` key outside the rule's ``to_fields``, ``text_fields`` and
-  ``allowed_fields`` is denied, so a ``cc`` cannot ride along unchecked;
+  ``allowed_fields`` is denied, so a ``cc`` cannot ride along unchecked. A recipient object may
+  carry ``number``, ``phone``, ``address``, ``email`` and a ``name`` (a plain display name: no
+  ``@ < > , ;``, quote or control characters), nothing else;
 * SMS: ``sms.enabled`` must be true; every recipient must be in ``sms.numbers`` (any common
-  spelling); every present text field fits ``max_chars`` (160); and no more than ``per_hour``
-  (3) and ``per_day`` (10) go per seat. A recipient object with several recipient keys must
-  agree on one recipient;
+  spelling); every present text field fits ``max_chars`` (160 characters: code points, not SMS
+  segments, so one emoji or curly quote can still split a text); and no more than ``per_hour``
+  (3) and ``per_day`` (10) texts go per seat. Every recipient entry in a call is one text,
+  repeats included, and a call that would take a cap past its limit is denied whole. A recipient
+  object with several recipient keys must agree on one recipient;
 * email through a connector: recipients only in ``email_owner``; anything else goes through
   ``notices/notify.py``, which guards and logs.
 
-``decide`` only decides. ``main`` records an allowed SMS in ``<state-dir>/<sha1(seat)[:12]>.json``
-(timestamps pruned after 24 h) while holding an exclusive ``flock`` on ``<state-dir>/outbound.lock``
-across the check and the record; a lock it cannot get within ``LOCK_WAIT_SECONDS`` is a deny ("rate
-state is locked"). A deny reason never prints a full number or address: numbers show their last
-four digits, addresses their domain. No opinion is exit 0 with no output.
+``decide`` only decides. ``main`` records an allowed SMS, one timestamp per text, in
+``<state-dir>/<sha1(seat)[:12]>.json`` (timestamps pruned after 24 h) while holding an exclusive
+``flock`` on ``<state-dir>/outbound.lock`` across the check and the record; a lock it cannot get
+within ``LOCK_WAIT_SECONDS`` is a deny ("rate state is locked"). A deny reason never prints a full
+number or address: numbers show their last four digits, addresses their domain. No opinion is exit
+0 with no output.
 """
 import argparse
 import fnmatch
@@ -91,7 +102,8 @@ except BaseException as _exc:  # noqa: B902
     def normalize_address(s):   # never reached: main denies first
         return None
 
-# Matched against the normalized tool part (lowercase, no "_" or "-"), never the server name.
+# Matched against the normalized tool part (lowercase, no "_" or "-"): everything after the first
+# "__" past "mcp__", so a server name holding "__" over-denies, in the fail-closed direction.
 ALWAYS_DENIED = ["*campaign*", "*bulk*", "*broadcast*", "*subscribe*"]
 FAIL_CLOSED = ALWAYS_DENIED + ["*send*", "*sms*", "*textmessage*", "*reply*", "*forward*", "*routing*"]
 DEFAULT_STATE_DIR = os.path.join("~", ".local", "state", "watchtower", "outbound")
@@ -100,7 +112,11 @@ HOOK_TIMEOUT_SECONDS = 10      # the settings entry's timeout
 LOCK_WAIT_SECONDS = 2.0        # bounded wait for the rate lock, well inside the hook timeout
 LOCK_RETRY_SECONDS = 0.05
 RECIPIENT_KEYS = ("number", "phone", "address", "email")
+RECIPIENT_OBJECT_KEYS = RECIPIENT_KEYS + ("name",)   # all a recipient object may carry
+# A display name holds nothing that could read as an address, a list or a header line.
+_BAD_NAME = re.compile(r'[@<>,;"\x00-\x1f\x7f\x85\u2028\u2029]')
 CHANNELS = ("sms", "email")
+PROJECT_DIR_VAR = "CLAUDE_PROJECT_DIR"   # the session's start root, which a `cd` does not move
 
 
 class Deny(Exception):
@@ -163,10 +179,13 @@ def _split(item: str) -> List[str]:
 
 
 def _recipients(tool_input: dict, fields, norm) -> List[str]:
-    """Every recipient string in the present ``fields``, split on ``,`` and ``;``.
+    """Every recipient string in the present ``fields``, split on ``,`` and ``;``. Each entry is
+    one text (or one mail), repeats included.
 
-    A recipient object with several recipient keys must agree: every key must normalize to the
-    same recipient(s), else deny.
+    A recipient object carries only ``RECIPIENT_KEYS`` and a string ``name``: any other key (a
+    nested cc, a fallback number, a per-recipient text) is denied, since nothing here checks it.
+    One with several recipient keys must agree: every key must normalize to the same
+    recipient(s), else deny.
     """
     found, out = False, []
     for field in fields:
@@ -176,6 +195,14 @@ def _recipients(tool_input: dict, fields, norm) -> List[str]:
         value = tool_input[field]
         for item in (value if isinstance(value, list) else [value]):
             if isinstance(item, dict):
+                for key in item:
+                    if key not in RECIPIENT_OBJECT_KEYS:
+                        raise Deny("a recipient object carries a field the guard does not check: %s"
+                                   % str(key)[:40])
+                if "name" in item and not (isinstance(item["name"], str)
+                                           and not _BAD_NAME.search(item["name"])):
+                    raise Deny("a recipient object's name is not a plain display name (no @ < > , ; "
+                               "quote or control characters)")
                 present = [item[k] for k in RECIPIENT_KEYS if k in item]
                 if not present:
                     raise Deny("a recipient object has no number, phone, address or email")
@@ -266,13 +293,15 @@ def _load_config(path: str) -> Tuple[Optional[dict], str]:
     return doc, ""
 
 
-def _find_seat(cwd: Any, seats: dict) -> Tuple[str, dict]:
-    if not isinstance(cwd, str) or not os.path.isabs(cwd):
-        raise Deny("the call carries no absolute cwd, so no seat can be chosen")
-    real_cwd, best = os.path.realpath(cwd), None
+def _find_seat(project_dir: Any, seats: dict) -> Tuple[str, dict]:
+    """The longest seat root containing the session's project root (``$CLAUDE_PROJECT_DIR``).
+    Never the event's ``cwd``: that follows the agent's own ``cd``, into another seat included."""
+    if not isinstance(project_dir, str) or not os.path.isabs(project_dir):
+        raise Deny("%s is unset or not absolute, so no seat can be chosen" % PROJECT_DIR_VAR)
+    real_dir, best = os.path.realpath(project_dir), None
     for root, policy in seats.items():
         r = os.path.realpath(root)
-        if real_cwd == r or real_cwd.startswith(r.rstrip(os.sep) + os.sep):
+        if real_dir == r or real_dir.startswith(r.rstrip(os.sep) + os.sep):
             if best is None or len(r) > len(best[0]):
                 best = (r, policy)
     if best is None:
@@ -328,7 +357,8 @@ def _check_sms(rule, tool_input, seat, policy, state_dir, now):
     cc = sms.get("default_country_code")
     allowed = {normalize_number(n, cc) for n in sms.get("numbers", [])} - {None}
     norm = lambda raw: normalize_number(raw, cc)  # noqa: E731
-    for raw in _recipients(tool_input, rule["to_fields"], norm):
+    recipients = _recipients(tool_input, rule["to_fields"], norm)
+    for raw in recipients:
         num = norm(raw)
         if num is None:
             raise Deny("recipient %s is not a readable phone number" % _mask_number(raw))
@@ -340,17 +370,21 @@ def _check_sms(rule, tool_input, seat, policy, state_dir, now):
     limit = sms.get("max_chars", DEFAULT_MAX_CHARS)
     for t in texts:
         if len(t) > limit:
-            raise Deny("text is %d characters; the limit is %d (one segment)" % (len(t), limit))
+            raise Deny("text is %d characters; the limit is %d (the hook counts characters, not SMS "
+                       "segments)" % (len(t), limit))
     path = os.path.join(os.path.expanduser(state_dir),
                         hashlib.sha1(seat.encode("utf-8")).hexdigest()[:12] + ".json")
     t = now.timestamp()
     sent = [x for x in _load_state(path) if t - 86400 < x <= t + 60]
     per_hour, per_day = sms.get("per_hour", DEFAULT_PER_HOUR), sms.get("per_day", DEFAULT_PER_DAY)
-    if sum(1 for x in sent if t - 3600 < x) >= per_hour:
-        raise Deny("rate limit: %d texts an hour already sent for this seat" % per_hour)
-    if len(sent) >= per_day:
-        raise Deny("rate limit: %d texts a day already sent for this seat" % per_day)
-    return path, sent, t
+    texts, hour = len(recipients), sum(1 for x in sent if t - 3600 < x)
+    if hour + texts > per_hour:
+        raise Deny("rate limit: %d texts an hour for this seat: %d already sent, and this call would "
+                   "send %d more" % (per_hour, hour, texts))
+    if len(sent) + texts > per_day:
+        raise Deny("rate limit: %d texts a day for this seat: %d already sent, and this call would "
+                   "send %d more" % (per_day, len(sent), texts))
+    return path, sent, t, texts
 
 
 def _check_email(rule, tool_input, policy) -> None:
@@ -385,7 +419,7 @@ def _decide(event, host_cfg, state_dir, now, cfg_problem=""):
             return "send-shaped tool has no send rule (a read tool can be allow-listed by exact name)", None
         return None, None
     try:
-        seat, policy = _find_seat(event.get("cwd"), host_cfg["seats"])
+        seat, policy = _find_seat(os.environ.get(PROJECT_DIR_VAR), host_cfg["seats"])
         tool_input = event.get("tool_input")
         if not isinstance(tool_input, dict):
             raise Deny("the call has no tool_input object")
@@ -432,8 +466,8 @@ def evaluate(event: dict, host_cfg: Any, state_dir: str, now: datetime, cfg_prob
         reason, record = _decide(event, host_cfg, state_dir, now)   # again, now that nobody races us
         if reason or record is None:
             return reason
-        path, sent, t = record
-        _save_state(path, sent + [t])
+        path, sent, t, texts = record
+        _save_state(path, sent + [t] * texts)     # one entry per text, so later calls count them
         return None
     finally:
         os.close(fd)           # releases the lock

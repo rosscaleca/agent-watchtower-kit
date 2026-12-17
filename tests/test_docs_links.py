@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Every relative link in ``README.md``, ``docs/**/*.md`` and ``templates/**/*.md`` points at
-something that exists, and every ``#anchor`` on a Markdown target names a heading there, slugged
-the way GitHub slugs it.
+"""Every relative link in ``README.md``, ``docs/**/*.md``, ``templates/**/*.md`` and
+``skill/**/*.md`` points at something that exists, and every ``#anchor`` on a Markdown target
+names a heading there, slugged the way GitHub slugs it.
 
 A broken link in a rules doc is a rule nobody can follow. A failing link is fixed in the doc,
 never skipped here. Links inside fenced code blocks and inline code are not links, so they are
@@ -129,6 +129,7 @@ def doc_files(root):
     files = [os.path.join(root, "README.md")]
     files += sorted(glob.glob(os.path.join(root, "docs", "**", "*.md"), recursive=True))
     files += sorted(glob.glob(os.path.join(root, "templates", "**", "*.md"), recursive=True))
+    files += sorted(glob.glob(os.path.join(root, "skill", "**", "*.md"), recursive=True))
     return [f for f in files if os.path.isfile(f)]
 
 
@@ -205,6 +206,8 @@ class CheckerTests(unittest.TestCase):
 class DocsLinkTests(unittest.TestCase):
     def test_every_relative_link_and_anchor_resolves(self):
         files = doc_files(ROOT)
+        # The skills link into the docs too (client-intake to the outbound guards, say).
+        self.assertTrue(any(os.sep + "skill" + os.sep in f for f in files), files)
         problems, n_links, n_anchors = check(ROOT, files)
         # Not vacuous: the docs link to each other a lot, some of them to headings.
         self.assertGreater(n_links, 50)

@@ -32,6 +32,9 @@ _NEEDS_APPROVAL = {"correspondent": {"reply"}, "client": {"reply"}}
 # recipients.json key -> audience. Order is the order audiences are reported in.
 _LIST_KEYS = (("owner", "owner"), ("owner_other", "owner"), ("correspondents", "correspondent"),
               ("clients", "client"), ("agents", "agent"))
+# Every key load_recipients reads, by its spelling with case and separators dropped.
+_KNOWN_KEYS = {re.sub(r"[^a-z0-9]", "", k): k for k in [key for key, _ in _LIST_KEYS]
+               + ["always_cc", "client_senders_file"]}
 
 _DEFAULT_PATTERNS = (
     (re.compile(r"\b\d{6,}\b"), "long number"),
@@ -150,6 +153,13 @@ def load_recipients(seat_dir: str) -> dict:
         raise ValueError("recipients.json is missing or unreadable (%s)" % type(e).__name__)
     if not isinstance(raw, dict):
         raise ValueError("recipients.json must be a JSON object")
+    # Unknown keys are ignored (a retired one, say), but a near-miss of a known key is refused:
+    # "always_CC" read as no always_cc would quietly drop the owner's copy of every send.
+    for k in raw:
+        known = _KNOWN_KEYS.get(re.sub(r"[^a-z0-9]", "", str(k).lower()))
+        if known and k != known:
+            raise ValueError("recipients.json: key %s looks like a misspelling of %r; fix it"
+                             % (repr(k)[:60], known))
     rec = {}
     for key, _ in _LIST_KEYS:
         v = raw.get(key, [])
@@ -213,26 +223,44 @@ def audience_of(recipients: dict, address) -> Optional[str]:
     return None
 
 
+def leak_settings_problem(settings) -> Optional[str]:
+    """Why the config's ``leak_patterns`` / ``leak_words`` cannot be used, naming the key, or None.
+    Absent or null is none configured; anything else must be a list of non-empty strings. A
+    wrong type must refuse, never quietly turn the seat's own leak words off."""
+    for key in ("leak_patterns", "leak_words"):
+        v = (settings or {}).get(key)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, str) and x for x in v)):
+            return "invalid %s in config (it must be a list of non-empty strings)" % key
+    return None
+
+
 def leak_findings(text: str, settings: dict) -> list:
-    """Distinct KINDS of leak in ``text`` (never the values). IPs and emails use mask.py's broad,
-    fail-closed detector; the rest are default patterns plus the config's ``leak_patterns`` and
-    ``leak_words`` (words match case-insensitively on word boundaries)."""
+    """Distinct KINDS of leak in ``text`` (never the values). IPs, phone numbers and emails use
+    mask.py's fail-closed detector; the rest are default patterns plus the config's
+    ``leak_patterns`` and ``leak_words``. A word matches case-insensitively as a whole word: an
+    edge of it that is a letter, digit or underscore is not glued to another; an edge that is
+    punctuation matches anywhere, so ``#acme-ops`` and ``C++`` match too."""
     text = text if isinstance(text, str) else str(text)
     settings = settings or {}
     found = list(mask.leak_kinds(text))
     for rx, kind in _DEFAULT_PATTERNS:
         if rx.search(text):
             found.append(kind)
-    pats = settings.get("leak_patterns") or []
-    for pat in pats if isinstance(pats, list) else []:
+    problem = leak_settings_problem(settings)
+    if problem:
+        return _dedupe(found + [problem])
+    for pat in settings.get("leak_patterns") or []:
         try:
             if re.search(pat, text):
                 found.append("configured pattern")
-        except (re.error, TypeError):
+        except re.error:
             found.append("invalid leak pattern in config")
-    words = settings.get("leak_words") or []
-    for w in words if isinstance(words, list) else []:
-        if isinstance(w, str) and w and re.search(r"\b%s\b" % re.escape(w), text, re.I):
+    for w in settings.get("leak_words") or []:
+        # Whole words: an edge that is a word character must not touch another one. An edge that is
+        # punctuation ("#ops", "C++") needs no boundary, as with \b it never had one.
+        left = r"(?<!\w)" if re.match(r"\w", w[0]) else ""
+        right = r"(?!\w)" if re.match(r"\w", w[-1]) else ""
+        if re.search(left + re.escape(w) + right, text, re.I):
             found.append("word %r" % w)
     return _dedupe(found)
 

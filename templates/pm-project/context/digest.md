@@ -48,7 +48,9 @@ seat's mail wrapper (`send_command` in `context/notices.json`). One call
 per step, from this directory:
 
 1. Preview: `python3 -I ~/Development/Agent-Watchtower/notices/notify.py reports/<client_id>.json --seat . --preview reports/<client_id>.html`.
-   Exit 2 is a refusal with its reason: fix the spec, never the guard.
+   Exit 2 is a refusal with its reason: fix the spec, never the guard. A
+   preview goes only in `reports/` or the system temp directory (on macOS
+   `$TMPDIR`, not `/tmp`).
 2. Send: the same command without `--preview`.
 3. It counts as sent only when notify.py prints `sent+verified: id=…`;
    `already sent` means it went earlier. Exit 3 (`send NOT verified`): read

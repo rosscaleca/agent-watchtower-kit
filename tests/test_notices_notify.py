@@ -5,8 +5,10 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -355,8 +357,344 @@ class Refusals(NotifyCase):
         rc, o = self.run_notify(self.spec())
         self.assertEqual(rc, 2)
 
+    # A misspelt or wrong-typed key in notices.json is refused, never silently ignored
+    def test_unknown_notices_key_refused_and_named(self):
+        # A comment key is no exception: every send and every preview is refused until it goes.
+        for key in ("leak_word", "Leak_Words", "always_cc", "sms", "signatrue", "_comment"):
+            for extra in ((), ("--preview", os.path.join(self.seat, "p.html"))):
+                with self.subTest(key=key, preview=bool(extra)):
+                    cfg = dict(self.cfg)
+                    cfg[key] = ["watchtower"]
+                    self.write_json("notices.json", cfg)
+                    rc, o = self.run_notify(self.spec(), *extra)
+                    self.assertEqual(rc, 2, o)
+                    self.assertIn("notices.json", o)
+                    self.assertIn(repr(key), o)
+        self.assertEqual(self.call_count(), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "p.html")))
+
+    def test_wrong_typed_leak_settings_refused_for_every_audience(self):
+        for key, value in (("leak_words", "watchtower"), ("leak_patterns", r"ACME-INT-\d+"),
+                           ("leak_words", ["ok", 5]), ("leak_patterns", {"p": 1})):
+            for spec in (self.spec(), self.spec(client_id="c-1", subject="Acme: Notice",
+                                                to=["security@acme.example"])):
+                with self.subTest(key=key, value=value, to=spec.get("to")):
+                    self.cfg[key] = value
+                    self.save_cfg()
+                    rc, o = self.run_notify(spec)
+                    self.assertEqual(rc, 2, o)
+                    self.assertIn(key, o)
+            self.cfg[key] = []
+        self.assertEqual(self.call_count(), 0)
+
+    def test_every_documented_notices_key_is_accepted(self):
+        self.cfg.update({"client_actions_note": "", "send_input": "stdin", "log": "reports/mail.tsv"})
+        self.save_cfg()
+        rc, o = self.run_notify(self.spec())
+        self.assertEqual(rc, 0, o)
+
+
+class SpecShape(NotifyCase):
+    # A malformed sub-field is a refusal (exit 2), never a traceback
+    def test_malformed_sub_fields_refused(self):
+        bad = [("sections", [{"heading": "H", "bullets": 5}]), ("sections", [{"heading": "H", "table": "x"}]),
+               ("sections", [{"heading": "H", "table": {"rows": [5]}}]),
+               ("sections", [{"heading": "H", "table": {"nowrap": [[0]]}}]),
+               ("findings", [{"severity": "Low", "title": "t", "detail": 5}])]
+        for k, v in bad:
+            for extra in ((), ("--preview", os.path.join(self.seat, "p.html"))):
+                with self.subTest(field=k, value=v, preview=bool(extra)):
+                    rc, o = self.run_notify(self.spec(**{k: v}), *extra)
+                    self.assertEqual(rc, 2, o)
+                    self.assertTrue(o.startswith("refused: spec "), o)
+        self.assertEqual(self.call_count(), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "reports", "mail.tsv")))
+
+    def test_preview_with_a_lone_surrogate_writes(self):
+        out = os.path.join(self.seat, "p.html")
+        rc, o = self.run_notify(self.spec(intro="a \ud800 b"), "--preview", out)
+        self.assertEqual(rc, 0, o)
+        self.assertTrue(o.startswith("preview: "), o)
+        with open(out, encoding="utf-8") as f:
+            self.assertIn("\\ud800", f.read())
+
+    # A preview never writes over the seat's config or its log
+    def test_preview_refuses_the_seats_context_and_log(self):
+        self.run_notify(self.spec(client_id="id-sent"))
+        ctx = os.path.join(self.seat, "context")
+        os.symlink(os.path.join(ctx, "notices.json"), os.path.join(self.seat, "link.html"))
+        targets = [os.path.join(ctx, "recipients.json"), os.path.join(ctx, "notices.json"),
+                   os.path.join(ctx, "new.html"), os.path.join(ctx, "sub", "..", "notices.json"),
+                   os.path.join(self.seat, "link.html"), os.path.join(self.seat, "reports", "mail.tsv")]
+        before = {}
+        for t in targets:
+            if os.path.exists(t):
+                with open(t, "rb") as f:
+                    before[t] = f.read()
+        for t in targets:
+            with self.subTest(target=t):
+                rc, o = self.run_notify(self.spec(), "--preview", t)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+        for t, data in before.items():
+            with open(t, "rb") as f:
+                self.assertEqual(f.read(), data, t)
+        self.assertFalse(os.path.exists(os.path.join(ctx, "new.html")))
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
+        self.assertEqual(rc, 0, o)
+
+    # A preview goes only into the seat's existing reports/ or the system temp dir
+    def test_preview_into_reports_or_the_temp_dir_writes(self):
+        os.makedirs(os.path.join(self.seat, "reports"))
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        for out in (os.path.join(self.seat, "reports", "p.html"), os.path.join(other, "p.html")):
+            with self.subTest(out=out):
+                rc, o = self.run_notify(self.spec(), "--preview", out)
+                self.assertEqual(rc, 0, o)
+                self.assertTrue(os.path.isfile(out))
+
+    def test_preview_anywhere_else_is_refused(self):
+        stray = os.path.join(os.path.dirname(os.path.realpath(tempfile.gettempdir())), "kit-preview-stray.html")
+        self.addCleanup(lambda: os.path.exists(stray) and os.remove(stray))
+        home = os.path.join(os.path.expanduser("~"), "kit-preview-no-such-dir", "x.html")
+        for out in (os.path.join(tempfile.gettempdir(), "..", "kit-preview-stray.html"), home,
+                    os.path.join(self.seat, "context", "x.html")):
+            with self.subTest(out=out):
+                rc, o = self.run_notify(self.spec(), "--preview", out)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+                self.assertIn("reports/", o)
+                self.assertIn("temp", o)
+        self.assertFalse(os.path.exists(stray))
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "context", "x.html")))
+
+    def test_a_temp_dir_in_the_home_directory_is_no_temp_dir(self):
+        # gettempdir() follows $TMPDIR, which the caller sets (TMPDIR=~/.claude, say).
+        from unittest import mock
+        os.makedirs(os.path.join(self.seat, "reports"))
+        tmp = os.path.realpath(tempfile.gettempdir())
+        for home in (tmp, os.path.dirname(tmp)):
+            with self.subTest(home=home), mock.patch.object(notify, "_home", return_value=home):
+                other = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, other, True)
+                rc, o = self.run_notify(self.spec(), "--preview", os.path.join(other, "p.html"))
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+                self.assertFalse(os.path.exists(os.path.join(other, "p.html")))
+                rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
+                self.assertEqual(rc, 0, o)
+
+    def case_variant(self, path):
+        """``path`` with its letters' case swapped, when this disk finds it the same; else skip."""
+        variant = path.swapcase()
+        if variant == path or not os.path.exists(variant):
+            self.skipTest("this disk is case-sensitive")
+        return variant
+
+    def test_preview_never_overwrites_the_log_by_another_name(self):
+        self.run_notify(self.spec(client_id="id-sent"))
+        log = os.path.join(self.seat, "reports", "mail.tsv")
+        with open(log, "rb") as f:
+            before = f.read()
+        os.link(log, os.path.join(self.seat, "reports", "hard.tsv"))
+        targets = [os.path.join(self.seat, "reports", "hard.tsv")]
+        if sys.platform == "darwin" or os.path.exists(os.path.join(self.seat, "reports", "MAIL.tsv")):
+            targets.append(os.path.join(self.seat, "reports", "MAIL.tsv"))
+        for out in targets:
+            with self.subTest(out=out):
+                rc, o = self.run_notify(self.spec(), "--preview", out)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+        with open(log, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_preview_never_writes_through_a_hard_link(self):
+        os.makedirs(os.path.join(self.seat, "reports"))
+        recipients = os.path.join(self.seat, "context", "recipients.json")
+        with open(recipients, "rb") as f:
+            before = f.read()
+        link = os.path.join(self.seat, "reports", "r.html")
+        os.link(recipients, link)          # same file as context/recipients.json, inside reports/
+        rc, o = self.run_notify(self.spec(), "--preview", link)
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview"), o)
+        self.assertIn("hard link", o)
+        with open(recipients, "rb") as f:
+            self.assertEqual(f.read(), before)
+        # Any file with a second name is refused, wherever the other name is.
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        with open(os.path.join(other, "a.html"), "w") as f:
+            f.write("x")
+        os.link(os.path.join(other, "a.html"), os.path.join(self.seat, "reports", "b.html"))
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "b.html"))
+        self.assertEqual(rc, 2, o)
+        with open(os.path.join(other, "a.html")) as f:
+            self.assertEqual(f.read(), "x")
+
+    # An empty --preview (an unset shell variable) asked for a preview: it is refused, never sent
+    def test_an_empty_preview_path_is_refused_and_nothing_is_sent(self):
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                rc, o = self.run_notify(self.spec(), "--preview", value)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview: the path is empty"), o)
+                self.assertEqual(self.call_count(), 0)
+                self.assertFalse(os.path.exists(os.path.join(self.seat, "reports", "mail.tsv")))
+        # The same through the command line, as a shell would pass "$UNSET".
+        p = os.path.join(self.seat, "spec.json")
+        proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "..", "notices", "notify.py"), p,
+                               "--seat", self.seat, "--preview", ""], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("the path is empty", proc.stdout)
+        self.assertEqual(self.call_count(), 0)
+
+    def test_a_preview_to_a_directory_says_so(self):
+        reports = os.path.join(self.seat, "reports")
+        os.makedirs(os.path.join(reports, "sub"))
+        for target in (reports, os.path.join(reports, "sub")):
+            with self.subTest(target=target):
+                rc, o = self.run_notify(self.spec(), "--preview", target)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview: the path is a directory"), o)
+                self.assertNotIn("hard link", o)
+        self.assertEqual(self.call_count(), 0)
+        # A named pipe would block the write until a reader comes: refused as no regular file.
+        fifo = os.path.join(reports, "p.html")
+        os.mkfifo(fifo)
+        rc, o = self.run_notify(self.spec(), "--preview", fifo)
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview: the path is not a regular file"), o)
+
+    def test_preview_never_writes_into_context_by_another_spelling(self):
+        ctx = os.path.join(self.seat, "CONTEXT")
+        if not os.path.isdir(ctx):
+            self.skipTest("this disk is case-sensitive")
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(ctx, "x.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview"), o)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "context", "x.html")))
+
+    def test_a_temp_dir_spelt_as_the_home_directory_is_no_temp_dir(self):
+        from unittest import mock
+        tmp = os.path.realpath(tempfile.gettempdir())
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        # The home directory, spelt in another case: the same directory on this disk.
+        with mock.patch.object(notify, "_home", return_value=self.case_variant(tmp)):
+            rc, o = self.run_notify(self.spec(), "--preview", os.path.join(other, "p.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertFalse(os.path.exists(os.path.join(other, "p.html")))
+
+    def test_a_temp_dir_that_holds_the_home_directory_is_no_temp_dir(self):
+        # TMPDIR=/Users, say, would put all of ~/.claude inside the "temp" directory.
+        from unittest import mock
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        home = os.path.join(other, "home")
+        os.makedirs(home)
+        with mock.patch.object(notify, "_home", return_value=home), \
+                mock.patch.object(notify.tempfile, "gettempdir", return_value=other):
+            rc, o = self.run_notify(self.spec(), "--preview", os.path.join(other, "p.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertIn("a preview may go only in", o)
+        self.assertFalse(os.path.exists(os.path.join(other, "p.html")))
+
+    def test_no_password_entry_refuses_the_preview(self):
+        from unittest import mock
+        with mock.patch.object(notify.pwd, "getpwuid", side_effect=KeyError("no such uid")):
+            rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "p.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview"), o)
+        self.assertIn("password database", o)
+
+    def test_preview_into_reports_before_it_exists_is_refused(self):
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(self.seat, "reports", "p.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertTrue(o.startswith("refused: --preview"), o)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "reports")))
+
+    def test_preview_through_a_symlink_is_refused(self):
+        reports = os.path.join(self.seat, "reports")
+        os.makedirs(reports)
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        outside = os.path.join(other, "target.html")          # in the temp dir, but not where it says
+        home = os.path.join(os.path.expanduser("~"), "kit-preview-no-such-dir", "y.html")
+        for name, target in (("to-temp.html", outside), ("to-home.html", home)):
+            link = os.path.join(reports, name)
+            os.symlink(target, link)
+            with self.subTest(target=target):
+                rc, o = self.run_notify(self.spec(), "--preview", link)
+                self.assertEqual(rc, 2, o)
+                self.assertTrue(o.startswith("refused: --preview"), o)
+                self.assertIn("symlink", o)
+        self.assertFalse(os.path.exists(outside))
+        # A directory symlink inside reports/ that leads out is refused too (realpath of the parent).
+        os.symlink(os.path.join(self.seat, "context"), os.path.join(reports, "ctx"))
+        rc, o = self.run_notify(self.spec(), "--preview", os.path.join(reports, "ctx", "z.html"))
+        self.assertEqual(rc, 2, o)
+        self.assertFalse(os.path.exists(os.path.join(self.seat, "context", "z.html")))
+
 
 class Failures(NotifyCase):
+    # A send command that cannot start sent nothing, so its pending row is closed
+    def test_send_command_that_cannot_start_closes_its_pending_row(self):
+        self.cfg["send_command"] = [os.path.join(self.seat, "bin", "no-such-cli")]
+        self.save_cfg()
+        rc, o = self.run_notify(self.spec())
+        self.assertEqual(rc, 2, o)
+        self.assertIn("could not start", o)
+        self.assertIn("nothing was sent", o)
+        self.assertEqual([r[1] for r in self.log_rows()[1:]], ["pending", "unsent"])
+        self.cfg["send_command"] = [sys.executable, "-I", FAKE]
+        self.save_cfg()
+        rc, o = self.run_notify(self.spec())
+        self.assertEqual(rc, 0, o)
+        self.assertIn("sent+verified", o)
+        self.assertEqual(self.call_count(), 1)
+        self.assertEqual([r[1] for r in self.log_rows()[1:]], ["pending", "unsent", "pending", "sent"])
+
+    def test_one_unsent_row_closes_one_pending_row(self):
+        os.makedirs(os.path.join(self.seat, "reports"))
+        with open(os.path.join(self.seat, "reports", "mail.tsv"), "w") as f:
+            f.write("\t".join(HEADER) + "\n")
+            for state in ("pending", "pending", "unsent"):
+                f.write("\t".join(["2026-12-03T10:00:00Z", state, "findings", "owner", "id-1", "", "x",
+                                   "s"]) + "\n")
+        rc, o = self.run_notify(self.spec(client_id="id-1"))
+        self.assertEqual(rc, 3, o)
+        self.assertIn("pending since", o)
+        self.assertEqual(self.call_count(), 0)
+
+    def test_an_argument_too_long_for_argv_says_to_use_stdin(self):
+        import errno
+        from unittest import mock
+        self.cfg["send_input"] = "argv"
+        self.save_cfg()
+        with mock.patch.object(notify.subprocess, "Popen",
+                               side_effect=OSError(errno.E2BIG, "Argument list too long")):
+            rc, o = self.run_notify(self.spec())
+        self.assertEqual(rc, 2, o)
+        self.assertIn("nothing was sent", o)
+        self.assertIn('send_input to "stdin"', o)
+        self.assertEqual([r[1] for r in self.log_rows()[1:]], ["pending", "unsent"])
+
+    def test_unsent_row_clears_only_its_own_pending(self):
+        os.makedirs(os.path.join(self.seat, "reports"))
+        with open(os.path.join(self.seat, "reports", "mail.tsv"), "w") as f:
+            f.write("\t".join(HEADER) + "\n")
+            for state, cid in (("pending", "id-1"), ("unsent", "id-1"), ("pending", "id-1"),
+                               ("pending", "id-2"), ("unsent", "id-3")):
+                f.write("\t".join(["2026-12-03T10:00:00Z", state, "findings", "owner", cid, "", "x", "s"]) + "\n")
+        rc, o = self.run_notify(self.spec(client_id="id-1"))
+        self.assertEqual(rc, 3, o)
+        self.assertIn("pending since", o)
+        rc, o = self.run_notify(self.spec(client_id="id-2"))
+        self.assertEqual(rc, 3, o)
+        self.assertEqual(self.call_count(), 0)
+
     def test_status_not_sent_exit_3_names_id(self):
         os.environ["FAKE_SEND_MODE"] = "status-failed"
         rc, o = self.run_notify(self.spec())
@@ -377,6 +715,31 @@ class Failures(NotifyCase):
         rc, o = self.run_notify(self.spec())
         self.assertEqual(rc, 3)
         self.assertIn("message id=msg-0009", o)
+
+    def test_timeout_returns_even_when_a_grandchild_holds_the_pipe(self):
+        # A wrapper that hands the send to a helper process: the helper keeps the stdout pipe open
+        # after the wrapper is killed, and notify.py must not wait for it.
+        os.environ["FAKE_SEND_MODE"] = "grandchild"
+        old = notify.SEND_TIMEOUT
+        notify.SEND_TIMEOUT = 1
+        self.addCleanup(setattr, notify, "SEND_TIMEOUT", old)
+        pidfile = self.calls + ".grandchild"
+
+        def kill_helper():
+            try:
+                with open(pidfile) as f:
+                    os.kill(int(f.read()), 9)
+            except (OSError, ValueError):
+                pass
+        self.addCleanup(kill_helper)
+        start = time.monotonic()
+        rc, o = self.run_notify(self.spec())
+        took = time.monotonic() - start
+        self.assertEqual(rc, 3, o)
+        self.assertIn("timed out", o)
+        self.assertLess(took, 3.0)
+        self.assertTrue(os.path.exists(pidfile))
+        self.assertEqual([r[1] for r in self.log_rows()[1:]], ["pending"])
 
     def test_timeout_exit_3(self):
         os.environ["FAKE_SEND_MODE"] = "sleep"
@@ -401,6 +764,36 @@ class Failures(NotifyCase):
                 rc, o = self.run_notify(self.spec(client_id="id-n%d" % i))
                 self.assertEqual(rc, 3, o)
                 self.assertIn("to_addresses do not match", o)
+
+    # A reply that is not valid UTF-8 is "send NOT verified" (exit 3), never a traceback
+    def test_non_utf8_reply_not_verified(self):
+        for i, mode in enumerate(("non-utf8", "non-utf8-inside")):
+            with self.subTest(mode=mode):
+                os.environ["FAKE_SEND_MODE"] = mode
+                rc, o = self.run_notify(self.spec(client_id="id-u%d" % i))
+                self.assertEqual(rc, 3, o)
+                self.assertTrue(o.startswith("send NOT verified: "), o)
+                self.assertIn("UTF-8", o)
+                self.assertIn("pending log row stays", o)
+                rows = [r for r in self.log_rows()[1:] if r[4] == "id-u%d" % i]
+                self.assertEqual([r[1] for r in rows], ["pending"])
+        self.assertEqual(self.call_count(), 2)
+        os.environ.pop("FAKE_SEND_MODE")
+        rc, o = self.run_notify(self.spec(client_id="id-u0"))
+        self.assertEqual(rc, 3)
+        self.assertIn("pending since", o)
+        self.assertEqual(self.call_count(), 2)
+
+    def test_non_utf8_reply_through_the_cli(self):
+        p = os.path.join(self.seat, "spec.json")
+        with open(p, "w") as f:
+            json.dump(self.spec(), f)
+        env = dict(os.environ, FAKE_SEND_MODE="non-utf8")
+        proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "..", "notices", "notify.py"), p,
+                               "--seat", self.seat], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn("send NOT verified", proc.stdout)
+        self.assertNotIn("Traceback", proc.stderr)
 
     def test_mcp_shape_unwrapped(self):
         self.cfg["output_shape"] = "mcp"
@@ -491,6 +884,26 @@ class Audiences(NotifyCase):
         rc, o = self.run_notify(self.client_spec(sections=sec))
         self.assertEqual(rc, 2, o)
         self.assertEqual(self.call_count(), 0)
+
+    def test_a_numbered_title_that_starts_with_a_date_and_a_count_is_sent(self):
+        # The renderer numbers actions and findings ("1. 2026-12-03 412 sign-ins"): the "1." is
+        # not a number right before the date, so the client copy is sent.
+        title = "2026-12-03 412 sign-ins"
+        for n, kw in enumerate(({"actions": [title]},
+                                {"findings": [{"severity": "low", "title": title, "detail": "From the sign-in log."}]})):
+            with self.subTest(kw=sorted(kw)):
+                before = self.call_count()
+                rc, o = self.run_notify(self.spec(client_id="c-date-%d" % n, subject="Acme: Notice",
+                                                  to=["security@acme.example"], **kw))
+                self.assertEqual(rc, 0, o)
+                self.assertEqual(self.call_count(), before + 1)
+                self.assertIn("1. " + title if "actions" in kw else "1. [low] " + title,
+                              self.last_call()["args"]["text"])
+        # A number right before the date still joins it, and the copy is refused.
+        before = self.call_count()
+        rc, o = self.run_notify(self.client_spec(actions=["555 2026-12-03 sign-ins"]))
+        self.assertEqual(rc, 2, o)
+        self.assertEqual(self.call_count(), before)
 
     def test_leak_in_href_refused(self):
         sec = [{"heading": "H", "table": {"columns": ["a"], "rows": [[{"text": "go", "href": "https://10.0.0.5/admin"}]]}}]

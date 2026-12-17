@@ -1,7 +1,7 @@
 """Inbound DKIM/DMARC alignment from RFC 8601 ``Authentication-Results`` headers.
 
-An agent uses ``check_alignment`` to decide whether a mail really comes from the address in its
-From header. Only headers stamped by a receiving server you trust (its authserv-id is in
+``check_alignment`` checks DKIM/DMARC alignment for the From address's domain, not the address.
+Only headers stamped by a receiving server you trust (its authserv-id is in
 ``trusted_authserv_ids``) count; any other ``Authentication-Results`` header may have been
 inserted by the sender. Callers pass header values as strings, TOP FIRST (in the order they
 appear in the message): no MIME parsing.

@@ -107,7 +107,8 @@ The scale is the kit's. Nothing here is **Critical** by itself.
   So the script fails loudly if the shape changes, and an owner can tell: a response that is
   not the envelope (a bare list included) is an error, and so is a page that comes back full
   (`per_page` rows) with no `nextCursor`, which would otherwise silently cut enrollments at the
-  page size (or, rarely, the data really is exactly `per_page` rows; check before trusting a partial pull). Either way it exits 1 naming the path and writes nothing. The script stops when
+  page size (or, rarely, the data really is exactly `per_page` rows; check before trusting a
+  partial pull). Either way it exits 1 naming the path and writes nothing. The script stops when
   `nextCursor` is missing or empty on a short page, or `data` is empty. It is capped at 200
   requests; hitting the cap is an error and nothing is written.
 - **Campaign names are free text, the date in a name can be wrong** (for example "2031.04" on a

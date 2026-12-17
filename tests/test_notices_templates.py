@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, ROOT)
 
-from notices import notify  # noqa: E402
+from notices import guard, notify  # noqa: E402
 
 TEMPLATE = os.path.join(ROOT, "templates", "pm-project")
 CONTEXT = os.path.join(TEMPLATE, "context")
@@ -30,7 +30,7 @@ ALERT = os.path.join(CONTEXT, "alert.example.mail.json")
 DIGEST = os.path.join(CONTEXT, "digest.example.mail.json")
 WRAPPER = ["python3", "-I", "bin/mail_cli.py"]
 
-# Ruling R3: what counts as an email address and as phone-like, and what is reserved.
+# What counts as an email address and as phone-like, and what is reserved.
 EMAIL = re.compile(r"[A-Za-z0-9._%+'*-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 PHONE_LIKE = (re.compile(r"\+\d[\d\s().-]{7,}\d"),
               re.compile(r"\(\d{3}\)\s?\d{3}-\d{4}"),
@@ -189,8 +189,11 @@ class ExamplesRender(unittest.TestCase):
     def test_settings_example_denies_the_raw_send_verbs_and_list_edits(self):
         deny = load(os.path.join(TEMPLATE, "settings.example.json"))["permissions"]["deny"]
         # A leading "*" catches path and interpreter variants ("python3 bin/…", "./bin/…").
+        # Every verb the guard refuses (routing and forwarding changes included), and the send.
+        verbs = sorted(guard.REFUSED_VERBS | {"send_message"})
+        self.assertEqual(len(verbs), 6)
         for cli in ("mail_cli.py", "inbox_cli.py"):
-            for verb in ("send_message", "reply_to_message", "forward_message", "send_draft"):
+            for verb in verbs:
                 self.assertIn("Bash(*%s %s*)" % (cli, verb), deny)
         for name in ("recipients.json", "notices.json"):
             self.assertIn("Edit(/context/%s)" % name, deny)
@@ -207,7 +210,7 @@ class ExamplesRender(unittest.TestCase):
             self.assertIn("notices/notify.py", part)
         self.assertIn("sent+verified", escalations)
         self.assertNotIn("context/client.md", escalations)   # recipients come from recipients.json
-        self.assertRegex(tools, r"(?is)never call.{0,80}send,\s+reply,\s+forward\s+or\s+draft\s+verbs")
+        self.assertRegex(tools, r"(?is)never call.{0,80}send,\s+reply,\s+forward,\s+draft\s+or\s+routing\s+verbs")
         with open(os.path.join(TEMPLATE, "README.md"), encoding="utf-8") as f:
             prereq = f.read().split("## Prerequisites", 1)[1].split("\n## ", 1)[0]
         self.assertIn("bin/mail_cli.py", prereq)

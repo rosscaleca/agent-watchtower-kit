@@ -142,8 +142,76 @@ class GuardTests(unittest.TestCase):
             for v in ("pat@acme.example", "1234567", "someone"):
                 self.assertNotIn(v, " ".join(f))
 
+    # A phone number in any common format is a leak, named by kind only
+    def test_formatted_phone_number_refused_for_client(self):
+        for raw in ("+1 555-010-0123", "(555) 010-0123", "+44 20 7946 0958", "555-010-0123"):
+            with self.subTest(raw=raw):
+                self.assertIn("phone number", guard.leak_findings("call %s today" % raw, {}))
+                r = self.check(["security@acme.example"], "findings", text="call %s today" % raw)
+                self.assertFalse(r.ok)
+                self.assertIn("client text contains phone number", r.reasons)
+                self.assertNotIn(raw, " ".join(r.reasons))
+
+    # A date next to a count, or a row of counts, is no phone number: a client may be told it
+    def test_a_date_and_a_count_are_not_refused_for_client(self):
+        for text in ("On 2026-12-03 12 checks ran and all passed.", "2026-12-03 412 sign-ins",
+                     "Daily counts: 12 15 9 14 20 11"):
+            with self.subTest(text=text):
+                self.assertEqual(guard.leak_findings(text, {}), [])
+                self.assertTrue(self.check(["security@acme.example"], "findings", text=text).ok)
+        # Fail closed: a number in pairs, more than one group after a date, or one right before it.
+        for text in ("+1 555 010 0123 12 texts", "Call 55 50 10 01 23 today", "12 15 19 14 20",
+                     "2026-12-03 555 0123", "555 2026-12-03"):
+            with self.subTest(text=text):
+                r = self.check(["security@acme.example"], "findings", text=text)
+                self.assertFalse(r.ok)
+                self.assertTrue(any(x.startswith("client text contains") for x in r.reasons), r.reasons)
+
+    # A word that starts or ends with punctuation still matches as a whole word
+    def test_leak_words_with_edge_punctuation_match(self):
+        for word, text in (("acme.internal", "see acme.internal today"), ("(acme)", "the (acme) team"),
+                           ("#acme-ops", "post it in #acme-ops"), ("C++", "we use C++ here"),
+                           (".corp", "on .corp hosts"), ("Project X.", "ask Project X."),
+                           ("acme.internal", "ACME.INTERNAL")):
+            with self.subTest(word=word):
+                self.assertIn("word %r" % word, guard.leak_findings(text, {"leak_words": [word]}))
+        # The whole-word test applies only on an edge that is itself a word character, so a word
+        # that starts or ends with punctuation also matches glued to text on that side.
+        for word, text in (("#ops", "555#ops"), ("C++", "C++host"), ("(acme)", "x(acme)y")):
+            with self.subTest(word=word, text=text):
+                self.assertIn("word %r" % word, guard.leak_findings(text, {"leak_words": [word]}))
+        # Still whole words only: no match glued to a letter, digit or underscore.
+        for word, text in (("acme.internal", "xacme.internal"), ("acme.internal", "acme.internals"),
+                           ("#acme-ops", "#acme-ops_2"), ("seat", "seated")):
+            with self.subTest(word=word, text=text):
+                self.assertEqual(guard.leak_findings(text, {"leak_words": [word]}), [])
+
+    # A wrong-typed leak setting fails closed, naming the key, like a bad regex
+    def test_wrong_typed_leak_settings_fail_closed(self):
+        for key, value in (("leak_words", "watchtower"), ("leak_words", ["ok", 5]), ("leak_words", [""]),
+                           ("leak_words", {"a": 1}), ("leak_patterns", r"ACME-INT-\d+"),
+                           ("leak_patterns", 7)):
+            with self.subTest(key=key, value=value):
+                found = guard.leak_findings("nothing here", {key: value})
+                self.assertTrue(any(key in f for f in found), found)
+                r = self.check(["security@acme.example"], "findings", text="nothing here",
+                               settings={key: value})
+                self.assertFalse(r.ok)
+                self.assertIn(key, " ".join(r.reasons))
+        for value in (None, []):
+            self.assertEqual(guard.leak_findings("nothing here", {"leak_words": value, "leak_patterns": value}), [])
+
     def test_leak_clean_text(self):
         self.assertEqual(guard.leak_findings("Everything is fine, 12345 ok.", {}), [])
+
+    # Six digits, the usual length of a one-time code, is already a long number
+    def test_six_digit_code_is_a_long_number_and_five_is_not(self):
+        self.assertIn("long number", guard.leak_findings("your code is 555010", {}))
+        self.assertNotIn("long number", guard.leak_findings("your code is 55501", {}))
+
+    # An address with a quoted local part is still an address
+    def test_quoted_local_part_is_an_email_address(self):
+        self.assertIn("email address", guard.leak_findings('write to "pat lee"@acme.example', {}))
 
     def test_config_patterns_and_words(self):
         s = {"leak_patterns": [r"SECRET-\d+"], "leak_words": ["seat"]}
@@ -260,6 +328,21 @@ class GuardTests(unittest.TestCase):
             guard.load_recipients(make_seat(raw="[]"))
         with self.assertRaises(ValueError):
             guard.load_recipients(make_seat(raw='{"owner": "owner@example.com"}'))
+
+    # A misspelt known key would silently drop what it carries (the owner's copy, say)
+    def test_misspelt_known_key_refused(self):
+        for key, known in (("always_CC", "always_cc"), ("alwayscc", "always_cc"), ("Always-Cc", "always_cc"),
+                           ("always cc", "always_cc"), ("Owner", "owner"), ("client_senders_File",
+                                                                             "client_senders_file")):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError) as cm:
+                    guard.load_recipients(make_seat({"owner": ["owner@example.com"], key: "owner@example.com"},
+                                                    senders=None))
+                self.assertIn(repr(key), str(cm.exception))
+                self.assertIn(repr(known), str(cm.exception))
+        # Unrelated keys are still ignored.
+        rec = guard.load_recipients(make_seat({"owner": ["owner@example.com"], "notes": "x"}, senders=None))
+        self.assertEqual(rec["owner"], ["owner@example.com"])
 
     def test_load_recipients_normalizes_and_dedupes(self):
         rec = guard.load_recipients(make_seat({
