@@ -98,10 +98,35 @@ def _status_configured(block):
     return status_wake.rules_of(block)[0] is not None
 
 
+def _darkseat_configured(block):
+    """Is a profile's ``darkseat`` block one the darkseat daemon watches? Asked of the daemon's own
+    ``configured``, as ``_status_configured`` asks the status daemon. If the module cannot be
+    imported, any ``to`` counts, so a broken daemon file is watched rather than excused."""
+    try:
+        import darkseat_wake  # sibling module; the daemons dir is sys.path[0] when run as a script
+    except Exception:
+        return isinstance(block, dict) and bool(block.get("to"))
+    return darkseat_wake.configured(block)
+
+
+def _darkseat_parked(profile_cfg):
+    """Why the darkseat daemon parks this profile (no usable send target), or None. Asked of the
+    daemon's own ``parked_reason``: its key can come from the darkseat block or the profile's inbox
+    block, so the question needs the whole profile, and only the daemon knows the order. The answer
+    is a reason, never a key; the watchdog still sends nothing and calls nothing. If the module
+    cannot be imported, nothing is parked, so a broken daemon file is watched rather than excused."""
+    try:
+        import darkseat_wake  # sibling module; the daemons dir is sys.path[0] when run as a script
+    except Exception:
+        return None
+    return darkseat_wake.parked_reason(profile_cfg)
+
+
 # source -> (config key on the profile, config subkey whose emptiness means
 # "not configured" — or a tuple of subkeys, any one of which configures it, or
 # a function of the block that says whether it is configured —, credential key
-# whose placeholder parks the profile)
+# whose placeholder parks the profile — or a function of the whole profile's
+# config that returns why it is parked, or None)
 SOURCES = {
     "github": ("github", "repos", None),
     "jira": ("jira", "projects", "api_token"),
@@ -114,6 +139,9 @@ SOURCES = {
     "advisories": ("advisories", ("vendors", "ecosystems", "keywords"), None),
     # Five-minute feed reads, and a state file saved every cycle. Public feeds: nothing parks it.
     "status": ("status", _status_configured, None),
+    # Mails the operator when a seat leaves its wakes unhandled. Its state file is rewritten every
+    # 60 s cycle, so the same stale threshold applies. Parked when no key or send target resolves.
+    "darkseat": ("darkseat", _darkseat_configured, _darkseat_parked),
 }
 PLACEHOLDERS = ("PASTE-TOKEN-HERE", "PASTE-KEY-HERE", "", None)
 #: The daemons the fleet report covers. Deliberately NOT `SOURCES`: that is
@@ -183,7 +211,11 @@ def classify(profile, source, cfg_block, labels, stale_secs, now):
         keys = required if isinstance(required, tuple) else (required,)
         if not block or not any(block.get(k) for k in keys):
             return "unconfigured", ""
-    if cred and not _has_credential(source, block, cred):
+    if callable(cred):
+        why = cred(cfg_block or {})
+        if why:
+            return "parked", why
+    elif cred and not _has_credential(source, block, cred):
         return "parked", "%s is a placeholder" % cred
     if labels is not None and ("com.watchtower.%s" % source) not in labels:
         return "dead", "launchd job com.watchtower.%s not loaded" % source

@@ -1,7 +1,7 @@
 set shell := ["bash", "-cu"]
 
 repo := justfile_directory()
-sources := "github jira bitbucket inbox schedule watchdog stalled advisories status"
+sources := "github jira bitbucket inbox schedule watchdog stalled advisories status darkseat"
 
 # List recipes
 default:
@@ -50,7 +50,9 @@ status:
     for f in "$HOME"/.local/state/watchtower/*/*.json; do
         [ -e "$f" ] || continue
         since=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('since','?'))" "$f" 2>/dev/null || echo '?')
-        echo "$(basename "$(dirname "$f")")/$(basename "$f" .json): since=$since"
+        extra=""
+        case "$f" in */darkseat/*.json) extra=$(python3 "{{repo}}/daemons/darkseat_wake.py" --status "$f" 2>/dev/null || true);; esac
+        echo "$(basename "$(dirname "$f")")/$(basename "$f" .json): since=$since${extra:+  $extra}"
     done
     echo "--- last event per log ---"
     for f in "$HOME"/Library/Logs/watchtower/*-*.log; do

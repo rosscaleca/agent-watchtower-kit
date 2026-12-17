@@ -30,6 +30,7 @@ change.
 | **Provider status pages** (Cloudflare, GitHub, Atlassian, AWS, Azure, Google, Slack, Zoom, Stripe and more) | Incidents in the parts of each provider the client names | `status` daemon | Every 5 min | None (public pages) | [status.md](status.md) |
 | **Clock** | Named wakes: hourly checks, digests | `schedule` daemon | Every 30 s; each entry fires at most once a day, with catch-up after downtime | None | [reference](../reference.md) |
 | **Watchtower itself** | Sources that went quiet | `watchdog` daemon | Continuous | None | [reference](../reference.md) |
+| **The seat itself** | A session that stopped handling its wakes; the operator is mailed, with no session involved | `darkseat` daemon | Every 60 s | An Inbox API key that can send from the block's `inbox_id` | [darkseat.md](../darkseat.md) |
 
 ## Shared operating model for scheduled systems
 

@@ -120,6 +120,18 @@
             "at": "13:00"
           }
         ]
+      },
+      "darkseat": {
+        "_comment": "Mails the operator, with no Claude session involved, when this profile's oldest unactioned wake (what `just unactioned` lists) is at least after_minutes old: one notice per dark episode, a reminder every renotify_minutes while it stays dark, one when it clears. Sent through the Inbox API from inbox_id. Key: api_key here, else the inbox block's per-inbox key for inbox_id, else inbox.api_key; api_url defaults to inbox.api_url, and an api_url here is used only with an api_key here. PASTE-KEY-HERE (or no api_key) here falls through to the inbox block's keys, so the block sends with those once they are real; it parks only when no level has a usable key. ignore_sources: logs not aged or counted. A profile with no acted cursor yet is not judged. The mail carries source, type, name, timestamps and counts, never event text. See docs/darkseat.md.",
+        "to": [
+          "operator@acme.example"
+        ],
+        "inbox_id": "00000000-0000-0000-0000-000000000000",
+        "api_key": "PASTE-KEY-HERE",
+        "after_minutes": 120,
+        "renotify_minutes": 360,
+        "ignore_sources": [],
+        "from_display_name": "Watchtower"
       }
     },
     "globex": {
