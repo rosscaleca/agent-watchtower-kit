@@ -2921,5 +2921,294 @@ class UpgradeFromOneRequestPerNotice(Base):
                          "send error (timeout))" % ts(int(t1 - 600)))
 
 
+# ------------------------------------------------------------------------------------------------
+# A late recovery's outage, one bad address, each address's reason, the closed flag across a
+# restart, and the log lines that name no address.
+# ------------------------------------------------------------------------------------------------
+
+THIRD = "third@acme.example"
+FIXED = "fixed@acme.example"
+
+
+class TwoAddresses(Base):
+    """``to`` is GOOD and SUPPRESSED. No tests of its own."""
+
+    def setUp(self):
+        Base.setUp(self)
+        self.block["to"] = [GOOD, SUPPRESSED]
+
+    def use(self, opener):
+        self.opener = opener
+        patch = mock.patch.object(dw, "OPENER", opener)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def assert_no_address(self, texts):
+        """No address, nor any part of one with its ``@``, in any of ``texts``."""
+        hits = [t for t in texts if "@" in t]
+        hits += [t for t in texts for a in (GOOD, SUPPRESSED, THIRD, FIXED) if a.split("@")[1] in t.lower()]
+        self.assertEqual(hits, [], "an address in a log line")
+
+
+class LateRecovery(TwoAddresses):
+    """A recovery states the outage as it was, however late it reaches an address."""
+
+    def _ten_minute_outage(self):
+        """Dark at t1, clear 10 minutes later: the recovery reaches GOOD, and SUPPRESSED refuses it."""
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.act()
+        clear = t1 + 600
+        (first,) = [b for b in self.cycle(clear) if b["to"] == [GOOD]]
+        self.assertEqual(first["subject"], "[Watchtower] acme: wakes handled again after 0h 10m")
+        ep = self.episode()
+        self.assertTrue(ep["closed"])
+        return t1, clear
+
+    def _late(self, t1, clear):
+        """72 hours on, the refused address is corrected: it gets the recovery at once."""
+        later = clear + 72 * 3600
+        self.block["to"] = [GOOD, FIXED]
+        (late,) = self.cycle(later)
+        self.assertEqual(late["to"], [FIXED])
+        self.assertEqual(late["subject"], "[Watchtower] acme: wakes handled again after 0h 10m")
+        self.assertIn("Dark for 0h 10m: first found dark at %s, found clear at %s." % (ts(t1), ts(clear)),
+                      late["text"])
+        self.assertIn("as of %s." % ts(later), late["text"], "built late, and says so")
+        self.assertIsNone(self.episode(), "every address has it")
+
+    def test_a_refused_address_corrected_72_hours_later_gets_the_10_minute_outage(self):
+        """Measured up to the late build, the mail would read "after 72h 10m" for a 10-minute outage."""
+        t1, clear = self._ten_minute_outage()
+        self.assertEqual(self.episode()["cleared"], clear)
+        self.restart()
+        self._late(t1, clear)
+
+    def test_a_state_saved_without_the_clear_time_reads_it_from_its_recovery(self):
+        """State from an older build has no ``cleared``: the pending recovery's own text says when."""
+        t1, clear = self._ten_minute_outage()
+        saved = self.saved()
+        del saved["episode"]["cleared"]
+        del saved["episode"]["reasons"]
+        with open(dw.state_path(PROFILE), "w") as fh:
+            json.dump(saved, fh)
+        self.restart()
+        self._late(t1, clear)
+
+    def test_with_no_recovery_to_read_the_clear_time_is_the_next_clear_cycle(self):
+        self.assertIsNone(dw._cleared_from(None))
+        self.assertIsNone(dw._cleared_from({"kind": "dark", "payload": {"text": "found clear at "
+                                                                                 "2026-01-01T00:00:00Z."}}))
+        self.assertIsNone(dw._cleared_from({"kind": "recovered", "payload": {"text": "garbled"}}))
+        self.assertIsNone(dw._cleared_from({"kind": "recovered", "payload": {"text": "found clear at "
+                                                                                      "2026-13-01T00:00:00Z."}}))
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        saved = self.saved()
+        del saved["episode"]["cleared"]
+        with open(dw.state_path(PROFILE), "w") as fh:
+            json.dump(saved, fh)
+        self.restart()
+        self.act()
+        sent = self.cycle(t1 + 300)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("found clear at %s." % ts(t1 + 300), sent[0]["text"])
+
+    def test_dark_again_before_the_recovery_went_out_forgets_the_clear_time(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)                                        # both have the dark notice
+        self.act()
+        self.opener.outcomes = [urllib.error.URLError("down"), urllib.error.URLError("down")]
+        self.cycle(t1 + 600)                                  # clear, and the recovery reaches no one
+        self.assertEqual(self.episode()["cleared"], t1 + 600)
+        self.log("inbox", mail(T0))
+        self.assertEqual(self.cycle(t1 + 660), [], "dark again: the recovery no longer fits")
+        self.assertIsNone(self.episode()["cleared"])
+        self.act()
+        sent = self.cycle(t1 + 900)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0]["subject"], "[Watchtower] acme: wakes handled again after 0h 15m")
+        self.assertIn("found clear at %s." % ts(t1 + 900), sent[0]["text"])
+
+    def test_a_spent_recovery_key_rebuilt_later_keeps_the_clear_time(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.act()
+        self.opener.outcomes = [201, marked_502()]
+        self.cycle(t1 + 60)                                   # clear: GOOD has it, SUPPRESSED's key is spent
+        (body,) = self.cycle(t1 + 60 + 3600)
+        self.assertEqual(body["to"], [SUPPRESSED])
+        self.assertEqual(body["subject"], "[Watchtower] acme: wakes handled again after 0h 1m")
+        self.assertIn("found clear at %s." % ts(t1 + 60), body["text"])
+
+
+class OneBadAddress(TwoAddresses):
+    """One address can stop no one's notice but its own."""
+
+    BAD = "bad\udcff@acme.example"
+
+    def test_an_address_that_is_not_valid_unicode_stops_no_one(self):
+        self.block["to"] = [GOOD, self.BAD]
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        sent = self.cycle(t1)
+        self.assertEqual([b["to"] for b in sent], [[GOOD], [self.BAD]])
+        self.assertEqual(sent[1]["client_id"], "wt-darkseat-acme-%d-dark1-%s" % (t1, dw.address_tag(self.BAD)))
+        self.assertEqual(dw.address_tag(self.BAD),
+                         hashlib.sha256(self.BAD.encode("utf-8", "surrogatepass")).hexdigest()[:10])
+        self.assertNotEqual(dw.address_tag(self.BAD), dw.address_tag("bad@acme.example"))
+        self.assertFalse([n for n in self.notes if "cycle failed" in n], self.notes)
+        self.assertEqual(self.episode()["sent"], 1)
+        self.restart()
+        self.assertEqual(self.cycle(t1 + 60), [], "saved and read back: both have it")
+
+    def test_a_request_that_raises_for_one_address_is_that_addresss_failure_alone(self):
+        real = dw.deliver
+
+        def deliver(target, body):
+            if body["to"] == [SUPPRESSED]:
+                raise RuntimeError("boom " + SUPPRESSED)
+            return real(target, body)
+
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        with mock.patch.object(dw, "deliver", deliver):
+            sent = self.cycle(t1)
+        self.assertEqual([b["to"] for b in sent], [[GOOD]])
+        ep = self.episode()
+        self.assertEqual(ep["sent"], 1)
+        send = ep["pending"]["sends"][1]
+        self.assertEqual((send["done"], send["spent"], send["last_error"]),
+                         (False, False, "send error (RuntimeError)"))
+        self.assertFalse([n for n in self.notes if "cycle failed" in n or "boom" in n], self.notes)
+        self.assert_no_address(self.notes)
+        (retry,) = self.cycle(t1 + 60)
+        self.assertEqual(retry["to"], [SUPPRESSED], "its key is kept, and tried again next cycle")
+        self.assertIsNone(self.episode()["pending"])
+
+
+class ReasonsPerAddress(TwoAddresses):
+    """The status row and the error line give each failing address its own last failure."""
+
+    def test_a_partly_delivered_notice_gives_each_failing_address_its_reason(self):
+        self.block["to"] = [GOOD, SUPPRESSED, THIRD]
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [201, api_error(422, "recipient_suppressed", retry_after=900), http_error(503)]
+        self.cycle(t1)
+        expected = ("DARK since %s, 1 notice(s) delivered; dark notice delivered to 1 of 3 recipients, NOT to "
+                    "recipients 2, 3 (1 failed in a row, last: recipient 2: HTTP 422 recipient_suppressed; "
+                    "recipient 3: HTTP 503)" % ts(t1))
+        self.assertEqual(dw.status_line(dw.state_path(PROFILE)), expected)
+        self.opener.outcomes = [http_error(504)]              # THIRD's second 5xx spends its key
+        self.assertEqual([b["to"] for b in self.cycle(t1 + dw.BACKOFF_FIRST_SECS)], [[THIRD]])
+        self.assertEqual(self.cycle(t1 + dw.BACKOFF_FIRST_SECS + 60), [], "rebuilt, and waiting")
+        self.assertIsNone(self.episode()["pending"]["sends"][2]["last_error"], "a fresh key for THIRD")
+        row = dw.status_line(dw.state_path(PROFILE))
+        self.assertIn("NOT to recipients 2, 3 (2 failed in a row, last: recipient 2: HTTP 422 recipient_suppressed; "
+                      "recipient 3: HTTP 504)", row, "each reason survives the rebuild")
+        self.assert_no_address([row])
+
+    def test_the_same_reason_reads_as_one(self):
+        self.block["to"] = [GOOD, SUPPRESSED, THIRD]
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [201, http_error(503), http_error(503)]
+        self.cycle(t1)
+        self.assertEqual(dw.status_line(dw.state_path(PROFILE)),
+                         "DARK since %s, 1 notice(s) delivered; dark notice delivered to 1 of 3 recipients, NOT to "
+                         "recipients 2, 3 (1 failed in a row, last: HTTP 503)" % ts(t1))
+
+    def test_a_notice_no_address_has_and_its_error_line(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [urllib.error.URLError("down"), urllib.error.URLError("gone")] * 3
+        for k in range(3):
+            self.cycle(t1 + 60 * k)
+        self.assertEqual(dw.status_line(dw.state_path(PROFILE)),
+                         "DARK since %s, 0 notice(s) delivered; dark notice NOT delivered (3 failed in a row, last: "
+                         "recipient 1: network error (str: down); recipient 2: network error (str: gone))" % ts(t1))
+        with open(os.path.join(self.logs, "acme-darkseat.log")) as fh:
+            (line,) = fh.read().splitlines()
+        self.assertIn("(recipients 1, 2 of 2) not delivered after 3 attempts — last: recipient 1: network error "
+                      "(str: down); recipient 2: network error (str: gone); check darkseat.to", line)
+        self.assert_no_address([line])
+
+    def test_a_delivered_address_loses_its_reason(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [urllib.error.URLError("down"), api_error(422, "recipient_suppressed")]
+        self.cycle(t1)
+        self.assertEqual(sorted(self.episode()["reasons"]), sorted([tag(GOOD), tag(SUPPRESSED)]))
+        self.cycle(t1 + 60)                                   # GOOD delivered; SUPPRESSED waits out its 422
+        self.assertEqual(self.episode()["reasons"], {tag(SUPPRESSED): "HTTP 422 recipient_suppressed"})
+
+
+class ClosedAcrossARestart(TwoAddresses):
+    def test_a_closed_episode_read_back_opens_a_new_one_when_dark_again(self):
+        """Were ``closed`` lost on the way through the file, the next dark period would go unannounced
+        until the reminder: the old episode would still be open, its dark notice already sent."""
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.act()
+        self.cycle(t1 + 60)                                   # the recovery: GOOD has it, SUPPRESSED refuses
+        self.assertTrue(self.episode()["closed"])
+        self.restart()
+        self.log("inbox", mail(T0))
+        sent = self.cycle(t1 + 600)
+        self.assertEqual([b["client_id"] for b in sent if b["to"] == [GOOD]],
+                         ["wt-darkseat-acme-%d-dark1-%s" % (t1 + 600, tag(GOOD))])
+        ep = self.episode()
+        self.assertEqual((ep["onset"], ep["closed"], ep["sent"]), (t1 + 600, False, 1))
+
+
+class LogLinesNameNoAddress(TwoAddresses):
+    """The daemon log names an address by its position, never by the address: the lines a key's
+    rebuild and a notice's end write, which the day-long simulation does not reach."""
+
+    def test_a_conflict_a_marked_502_and_a_key_stuck_in_flight(self):
+        self.block["to"] = [GOOD, SUPPRESSED, THIRD]
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [api_error(409, "idempotency_conflict"), marked_502(),
+                                api_error(409, "idempotency_in_flight")]
+        self.cycle(t1)
+        self.opener.outcomes = [201, 201, api_error(409, "idempotency_in_flight")]
+        self.cycle(t1 + dw.IN_FLIGHT_STUCK_SECS)
+        for said in ("is held for another body", "cannot deliver", "has been in flight for"):
+            self.assertTrue([n for n in self.notes if said in n], (said, self.notes))
+        self.assert_no_address(self.notes)
+
+    def test_a_changed_to_and_a_notice_that_goes_no_further(self):
+        self.use(InboxSuppression())
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.cycle(t1)
+        self.block["to"] = [GOOD, SUPPRESSED, THIRD]          # built again: recipients changed
+        self.cycle(t1 + 60)
+        self.act()
+        self.cycle(t1 + 120)                                  # clear: the dark notice goes no further
+        for said in ("is built again: its recipients or sender name changed", "goes no further"):
+            self.assertTrue([n for n in self.notes if said in n], (said, self.notes))
+        self.assert_no_address(self.notes)
+
+    def test_a_notice_dropped_unsent(self):
+        t1 = T0 + AFTER
+        self.dark_at(t1)
+        self.opener.outcomes = [urllib.error.URLError("down"), urllib.error.URLError("down")]
+        self.cycle(t1)
+        self.act()
+        self.cycle(t1 + 60)
+        self.assertTrue([n for n in self.notes if "dropped unsent" in n], self.notes)
+        self.assert_no_address(self.notes)
+
+
 if __name__ == "__main__":
     unittest.main()

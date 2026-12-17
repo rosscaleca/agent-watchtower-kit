@@ -52,8 +52,10 @@ cd <checkout> && just unactioned <profile>
 ```
 
 A recovery notice gives how long the profile was dark (from the cycle that first found it dark to
-the cycle that found it clear), the stamp of its oldest unhandled wake at the start, and the counts
-now.
+the cycle that first found it clear), the stamp of its oldest unhandled wake at the start, and the
+counts now. The clear time is saved with the episode, so a recovery that reaches an address late
+(one corrected days after a refusal) still states the outage as it was, not up to the moment it was
+sent; its "as of" line says when it was built.
 
 **No text from an event line reaches a mail.** Event text can be anyone's: a mail subject, a PR
 title, a comment. A mail carries the source (the log's name), the type (the line's first token, lower
@@ -115,13 +117,20 @@ case letters, digits and `_` only), a `name` only where it is the token straight
   `error: darkseat: <kind> notice to the operator not delivered after 3 attempts — last: HTTP 401; …`
   (`not confirmed`, when the last answer was in flight; `to the operator (recipient 2 of 2)` when
   `to` has more than one address), so the seat and `just unactioned` see it when the seat is back.
-  An attempt is a cycle: one with a failed request and no 2xx is one more in a row, however many
-  addresses failed in it. The streak belongs to the episode: a notice built again does not restart
-  it, a restart does not forget it, and only a delivery ends it, after which a new streak is told
-  again.
+  An attempt is a cycle: one with a failed request is one more in a row, however many addresses
+  failed in it. A delivery ends the streak first, so a cycle with a delivery to one address and a
+  failure to another starts a new streak at 1. The streak belongs to the episode: a notice built
+  again does not restart it, a restart does not forget it, and only a delivery ends it, after which a
+  new streak is told again. When the addresses failed for different reasons, the line gives each
+  one's (`last: recipient 1: HTTP 422 …; recipient 2: HTTP 503`).
 - **No answer** (a timeout, a network error): the same key goes again next cycle. The request may
   have reached the API and may still be running, and a same-key retry is the safe way to learn what
-  became of it. No answer spends nothing: a later unmarked 5xx is still a first one.
+  became of it. No answer spends nothing: a later unmarked 5xx is still a first one. **A hung API
+  costs up to 20 s (`SEND_TIMEOUT_SECS`) per address per profile each cycle**, so a cycle with three
+  addresses on two profiles can take two minutes.
+- **One address's request cannot stop another's.** Whatever one address's request raises (an
+  address that is not valid Unicode was one) is that address's failed attempt, noted as
+  `send error (<type>)`, and its key is kept.
 - **A 5xx:**
   - **Rebuilt under the next number,** after the wait: a 502 marked `outcome: unknown` (the key can
     never deliver), or a second 5xx on one key.
@@ -186,9 +195,11 @@ case letters, digits and `_` only), a `name` only where it is the token straight
   reminder's, the notice the dark seat is owed, so a failing send path still shows. A notice that
   reached some addresses and not the rest reads `…; dark notice delivered to 1 of 2 recipients, NOT
   to recipient 2 (3 failed in a row, last: HTTP 422 …)`, or `…, not yet to recipient 2` while that
-  address waits; a recovery likewise, after `clear again;`. When the send path is what failed, the
-  error line above lands in the dark seat's own log, so the operator's glance at the host is the one
-  place left that says so.
+  address waits; a recovery likewise, after `clear again;`. Each address's last failure is kept, so
+  addresses that failed for different reasons read `NOT to recipients 2, 3 (… last: recipient 2: HTTP
+  422 …; recipient 3: HTTP 503)`, and so does a notice no address has yet. When the send path is what
+  failed, the error line above lands in the dark seat's own log, so the operator's glance at the host
+  is the one place left that says so.
 - **A notice retried for hours keeps its bytes**, so the age it gives is the age when it was built,
   and its last line says when that was.
 - **A notice that no longer fits is dropped unsent**: a dark or reminder notice once the profile is
@@ -246,9 +257,10 @@ block's key to another host.
 
 `~/.local/state/watchtower/darkseat/<profile>.json` holds the episode (`onset`, the oldest stamp at
 onset, the notice number `seq`, the delivered count `sent`, `last_kind`, `last_sent`, the failing
-streak `failing` and whether it was told, `closed` once a recovery reached an address, and the
-`pending` notice with its payload and, per address, its request, whether it was delivered, and its
-key's attempts),
+streak `failing` and whether it was told, `reasons` (each address's last failure, keyed by the
+address's tag, never the address), `closed` once a recovery reached an address, `cleared` (when the
+profile was first found clear, while it stays clear), and the `pending` notice with its payload and,
+per address, its request, whether it was delivered, and its key's attempts),
 plus `since` (the last cycle, shown by `just status`, with the episode as above) and `build` (for
 `just fleet`). It is rewritten every completed cycle, so it is the source's watermark: the watchdog
 reports a dead or wedged darkseat daemon (`error: watchdog: darkseat stale`) like any other source. A

@@ -60,15 +60,16 @@ Delivery is idempotent and retried:
   taken the mail) STORES its 502 on the key, marked ``error.details.outcome: "unknown"``, and
   REPLAYS it to every retry with the key for as long as it keeps the key.
 - The episode advances (``sent``, ``last_kind``, ``last_sent``) only on a 2xx (to any address). A
-  failure is noted (no secret). The third failed attempt in a row (a cycle with a failed request and
-  no 2xx is one attempt, however many addresses failed in it) is told ONCE per streak as an ``error:
-  darkseat:`` line in ``<profile>-darkseat.log``, which the seat's queue and ``just unactioned``
-  carry; the streak is the episode's, so a notice built again does not restart it, and only a 2xx
-  ends it.
+  failure is noted (no secret). The third failed attempt in a row (a cycle with a failed request is
+  one attempt, however many addresses failed in it; a 2xx in the same cycle ends the streak before,
+  so that cycle starts a new one at 1) is told ONCE per streak as an ``error: darkseat:`` line in
+  ``<profile>-darkseat.log``, which the seat's queue and ``just unactioned`` carry; the streak is the
+  episode's, so a notice built again does not restart it, and only a 2xx ends it.
   ``just status`` shows an open episode and a notice not yet delivered, so the operator's own glance
   sees a failing send path too.
 - No answer (a timeout): the same key next cycle, the safe way to learn what became of a request
-  that may have reached the API.
+  that may have reached the API. A hung API costs up to ``SEND_TIMEOUT_SECS`` (20 s) per address per
+  profile each cycle.
 - A 5xx: a 502 marked ``outcome: unknown``, or a second 5xx on one key, spends the key, and the
   notice is built again under the next number; a first unmarked 5xx gets one same-key retry, even
   after a timeout (only unknown-outcome failures are stored and marked, so an unmarked 5xx is never
@@ -99,7 +100,9 @@ Delivery is idempotent and retried:
   cleared, a recovery once it is dark again. A notice whose ``to`` or ``from_display_name`` the
   config has since changed is built again under the next number (so a corrected address is used at
   once), for every address that does not have it yet. A notice always takes the next number, so a
-  key is never reused for another body.
+  key is never reused for another body. A recovery states the time the profile was first found
+  clear (``cleared``, saved with the episode), however late it is built: one built again days later
+  for a corrected address would otherwise report the days between as dark.
 
 Keys: ``darkseat.api_key``, else the per-inbox key for ``darkseat.inbox_id`` in the profile's
 ``inbox`` block, else that block's ``api_key`` (the ``inbox_wake`` order); ``api_url`` defaults to
@@ -512,13 +515,20 @@ def render(kind, profile, sv, s, ep, now, here):
                 "First found dark at %s. A reminder follows every %d min while it stays dark, and one "
                 "notice when it clears." % (iso(ep["onset"]), s.renotify // 60)] + footer
     else:
-        dark_for = span(now - ep["onset"])
+        # The outage ends when the profile was first found clear (``cleared``), not when this notice is
+        # built: a recovery built again days later, for an address corrected then, would otherwise
+        # report the days between as dark (a 10-minute outage would read as 72 hours). Only a state
+        # with no clear time (none to read, see ``_clean_episode``) uses ``now``.
+        clear_at = ep.get("cleared")
+        if clear_at is None:
+            clear_at = now
+        dark_for = span(clear_at - ep["onset"])
         subject = "[Watchtower] %s: wakes handled again after %s" % (profile, dark_for)
         text = ["The Watchtower profile %s is handling its wakes again: no unactioned wake is older "
                 "than %d min." % (profile, after_min), "",
                 "Host: %s" % here,
                 "Dark for %s: first found dark at %s, found clear at %s." % (
-                    dark_for, iso(ep["onset"]), iso(now)),
+                    dark_for, iso(ep["onset"]), iso(clear_at)),
                 "Its oldest unhandled wake then was stamped %s." % (ep.get("oldest") or "?"),
                 "Notices this episode before this one: %d." % ep["sent"],
                 _cursor_line(sv), ""] + _counts(sv, s) + footer
@@ -539,8 +549,10 @@ def build_payload(kind, profile, sv, s, ep, now):
 def address_tag(address):
     """A short stable tag for one address: the first 10 hex digits of the SHA-256 of the address in
     lower case. It names the address in a key, which is a request header and is logged, so the address
-    itself never is."""
-    return hashlib.sha256(address.strip().lower().encode("utf-8")).hexdigest()[:10]
+    itself never is. An address that is not valid Unicode (a lone surrogate, which JSON can carry) is
+    hashed as it stands (``surrogatepass``): a strict encoding would raise, and one such address
+    would stop the notice to every address."""
+    return hashlib.sha256(address.strip().lower().encode("utf-8", "surrogatepass")).hexdigest()[:10]
 
 
 def request_body(payload, i):
@@ -773,6 +785,32 @@ def _clean_pending(p):
             "sends": sends}
 
 
+#: The clear time as a recovery notice states it (``render``).
+_FOUND_CLEAR = re.compile(r"found clear at (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\.")
+
+
+def _cleared_from(raw):
+    """For a state saved by an older build, before ``cleared`` was kept: when the profile was found
+    clear, as the pending recovery notice says it, which was built on that cycle. None when there is
+    no recovery notice to read; the clear time is then that of the next clear cycle."""
+    payload = raw.get("payload") if isinstance(raw, dict) and raw.get("kind") == "recovered" else None
+    text = payload.get("text") if isinstance(payload, dict) else None
+    m = _FOUND_CLEAR.search(text) if isinstance(text, str) else None
+    if m is None:
+        return None
+    try:
+        return int(datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+    except ValueError:
+        return None
+
+
+def _clean_reasons(r):
+    """Each address's last failure, by its tag (``address_tag``), never by address."""
+    if not isinstance(r, dict):
+        return {}
+    return {k: v for k, v in r.items() if isinstance(k, str) and isinstance(v, str)}
+
+
 def _clean_failure(f):
     """The episode's last failure, ``{"kind", "detail"}``, or None."""
     if isinstance(f, dict) and f.get("kind") in ("dark", "reminder", "recovered") \
@@ -795,6 +833,9 @@ def _clean_episode(ep):
     if closed and (pending is None or pending["kind"] != "recovered"):
         # A closed episode is kept only for what is left of its recovery notice.
         return None
+    cleared = _int(ep.get("cleared"))
+    if cleared is None:
+        cleared = _cleared_from(raw)
     return {"onset": ep["onset"],
             "oldest": ep.get("oldest") if isinstance(ep.get("oldest"), str) else None,
             "seq": max(seq, sent, raw_seq), "sent": sent,
@@ -802,9 +843,15 @@ def _clean_episode(ep):
             "last_sent": _int(ep.get("last_sent")),
             "failing": _int(ep.get("failing")) or 0, "failing_told": ep.get("failing_told") is True,
             "last_failure": _clean_failure(ep.get("last_failure")),
+            # Each address's own last failure, for the status row, which would otherwise give every
+            # failing address the last one's reason.
+            "reasons": _clean_reasons(ep.get("reasons")),
             # The recovery notice reached at least one address: the episode is over, and is kept only
             # until the rest of its recipients have the recovery too, or the profile is dark again.
             "closed": closed,
+            # When the profile was first found clear, while it stays clear: the end of the outage that
+            # every recovery notice of the episode states, however late it is built.
+            "cleared": cleared,
             "pending": pending}
 
 
@@ -857,7 +904,7 @@ def status_line(path):
     # attempts of its own, so a row read from the notice would say nothing through the very outage
     # that spends keys. The streak and its last failure are the episode's, and survive the rebuild.
     last = ep["last_failure"]
-    failing = ("%s (%d failed in a row, last: %s)" % (_not_yet(last["detail"]), ep["failing"], last["detail"])
+    failing = ("%s (%d failed in a row, last: %s)" % (_not_yet(last["detail"]), ep["failing"], _last(p, ep))
                ) if ep["failing"] and last else None
     kind = p["kind"] if p else (last["kind"] if last else None)
     partial = _partly(p, ep) if p is not None and p["counted"] else None
@@ -886,8 +933,31 @@ def _partly(p, ep):
     last = ep["last_failure"]
     if ep["failing"] and last:
         return "%s, %s to %s (%d failed in a row, last: %s)" % (
-            head, "not confirmed" if _in_flight(last["detail"]) else "NOT", who, ep["failing"], last["detail"])
+            head, "not confirmed" if _in_flight(last["detail"]) else "NOT", who, ep["failing"], _last(p, ep))
     return "%s, not yet to %s" % (head, who)
+
+
+def _by_recipient(details):
+    """``(position, detail)`` pairs as one reason, or, when they differ, each one's by position:
+    ``recipient 2: HTTP 422 …; recipient 3: HTTP 503``. None when there are none."""
+    if not details:
+        return None
+    if len(set(d for _i, d in details)) == 1:
+        return details[0][1]
+    return "; ".join("recipient %d: %s" % (i + 1, d) for i, d in details)
+
+
+def _last(p, ep):
+    """The last failure as the status row gives it: the episode's, or, when the addresses still owed
+    the notice last failed for different reasons, each one's, rather than every failing address the
+    last one's reason."""
+    detail = ep["last_failure"]["detail"]
+    if p is None or len(p["sends"]) < 2:
+        return detail
+    owed = [(i, ep["reasons"].get(address_tag(x["body"]["to"][0]))) for i, x in enumerate(p["sends"])
+            if not x["done"]]
+    mine = [(i, r) for i, r in owed if r]
+    return _by_recipient(mine) if len(set(r for _i, r in mine)) > 1 else detail
 
 
 def save_state(profile, state, now):
@@ -963,6 +1033,8 @@ def _build_notice(kind, profile, sv, s, ep, now, keep=None, counted=False):
     ep["seq"] += 1
     payload = build_payload(kind, profile, sv, s, ep, now)
     keep = keep or {}
+    tags = set(address_tag(a) for a in payload["to"])
+    ep["reasons"] = {t: r for t, r in ep["reasons"].items() if t in tags}   # addresses still named
     ep["pending"] = {"kind": kind, "seq": ep["seq"], "counted": counted, "payload": payload,
                      "sends": [keep.get(a.lower()) or _fresh_send(payload, i) for i, a in enumerate(payload["to"])]}
 
@@ -1013,8 +1085,8 @@ def check_profile(profile, pcfg, target, state, now, memory):
     if verdict == "dark" and ep is None:
         ep = state["episode"] = {"onset": int(now), "oldest": sv.oldest.ts, "seq": 0, "sent": 0,
                                  "last_kind": None, "last_sent": None, "failing": 0,
-                                 "failing_told": False, "last_failure": None, "closed": False,
-                                 "pending": None}
+                                 "failing_told": False, "last_failure": None, "reasons": {},
+                                 "closed": False, "cleared": None, "pending": None}
         note("[%s] dark: oldest unactioned wake %s old (%s); episode %d opened"
              % (profile, span(now - sv.oldest.epoch), _event(sv.oldest), ep["onset"]))
         save_state(profile, state, now)  # the onset names every notice of the episode: saved first
@@ -1029,6 +1101,14 @@ def check_profile(profile, pcfg, target, state, now, memory):
         last = ep.get("last_failure")
         if verdict == "dark" and last and last["kind"] == "recovered":
             ep["last_failure"] = dict(last, kind="reminder")
+        # The end of the outage: the first cycle that finds the profile clear, kept while it stays
+        # clear, and forgotten when it is dark again before the episode closed (its recovery then no
+        # longer fits). A recovery built later (a spent key, a corrected address) states this time.
+        if verdict == "clear":
+            if ep["cleared"] is None:
+                ep["cleared"] = int(now)
+        else:
+            ep["cleared"] = None
         pending = ep["pending"]
         if pending is not None and not _fits(pending, verdict):
             _give_up(profile, pending, "the profile is %s now" % verdict)
@@ -1173,14 +1253,24 @@ def _send_all(profile, target, state, ep, now, memory):
     n = len(sends)
     answers = []
     for i, send in enumerate(sends):
-        if send["done"] or send["spent"] or _waiting(profile, target, pending, i, now, memory):
+        if send["done"] or send["spent"]:
             continue
-        answers.append((i, deliver(target, send["body"])))
+        try:
+            if _waiting(profile, target, pending, i, now, memory):
+                continue
+            answer = deliver(target, send["body"])
+        except Exception as e:
+            # Whatever one address's request raises, it is that address's failed attempt, never the
+            # others' (one address that is not valid Unicode must not stop the notice to all). Named by
+            # its type alone, as ``deliver`` names a send error; the key is kept.
+            answer = Answer(None, None, None, None, "send error (%s)" % type(e).__name__)
+        answers.append((i, answer))
     accepted = [(i, a) for i, a in answers if _ok(a)]
     failed = [(i, a) for i, a in answers if not _ok(a)]
     for i, answer in accepted:
         sends[i]["done"] = True
         memory.backoff.pop(_slot(profile, sends[i]), None)
+        ep["reasons"].pop(address_tag(sends[i]["body"]["to"][0]), None)
         note("[%s] %s notice delivered%s: %s (%s)"
              % (profile, pending["kind"], _to(i, n), sends[i]["body"]["client_id"], answer.detail))
     if accepted:
@@ -1197,9 +1287,10 @@ def _send_all(profile, target, state, ep, now, memory):
     if failed:
         # The streak is the EPISODE's: it survives a notice built again (a 409, a 5xx, a changed
         # recipient), so a send path that keeps failing is told whatever happens to the notice it was
-        # failing on, and its last failure is kept with it for ``just status``. It counts cycles: one
-        # with any failed request and no delivery is one more in a row, however many addresses failed
-        # in it, so a one-address profile counts exactly as before.
+        # failing on, and its last failure is kept with it for ``just status``. It counts cycles: a
+        # cycle with any failed request is one more in a row, however many addresses failed in it, so a
+        # one-address profile counts exactly as before. A delivery in the same cycle ended the streak
+        # just above, so that cycle's failure starts a new one, at 1.
         ep["failing"] += 1
         for i, answer in failed:
             _failed(profile, target, ep, pending, i, answer, now, memory)
@@ -1213,7 +1304,7 @@ def _send_all(profile, target, state, ep, now, memory):
                 emit(profile, "error: darkseat: %s notice to the operator%s %s after %d attempts "
                               "— last: %s; check darkseat.to, inbox_id and the api_key"
                      % (pending["kind"], who, "not confirmed" if in_flight else "not delivered",
-                        ep["failing"], last.detail))
+                        ep["failing"], _by_recipient([(i, a.detail) for i, a in failed])))
                 ep["failing_told"] = True
             except OSError as e:
                 note("[%s] note: could not write the error line (%s)" % (profile, e))
@@ -1235,6 +1326,7 @@ def _failed(profile, target, ep, pending, i, answer, now, memory):
     # An in-flight answer counts in the streak too, but is named as what it is: the first request with
     # the key may be delivering right now, so it is not confirmed, not undelivered.
     ep["last_failure"] = {"kind": pending["kind"], "detail": detail}
+    ep["reasons"][address_tag(send["body"]["to"][0])] = detail
     note("[%s] %s notice %s%s (attempt %d, %d in a row): %s — %s"
          % (profile, pending["kind"], "in flight, not confirmed" if in_flight else "NOT delivered", _to(i, n),
             send["attempts"], ep["failing"], cid, detail))
